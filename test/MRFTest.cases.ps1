@@ -796,7 +796,24 @@ $MRFCases = @(
                 if ($result.Status -eq "pass" -and -not ($printed -match "^mrf: reloaded meshes\\")) {
                     return New-MRFResult fail "the console did not print that it reloaded: $($printed -join '; ')"
                 }
+                if ($printed -match "^mrf: no file is at") { return New-MRFResult fail "it warned about a path a file is at: $($printed -join '; ')" }
                 $result
+            }
+        }
+    }
+    @{ Name = "console-reload-missing"; Row = "mrf reload <target>"; Scene = "Town"; Test = {
+            # A path no file is at: the console says so and reloads nothing.
+            $path = "meshes\mrftest\nothing.nif"
+            if ((Get-MRFProbe "loose $path") -match "exists$") { return New-MRFResult skip "a file is at $path" }
+            Invoke-MRFConsole {
+                $logStart = Get-MRFLogCount
+                Invoke-MRF -Command @("donereset", "consoletype mrf reload $path") | Out-Null
+                Start-Sleep -Seconds 1
+                $printed = @(Get-MRFConsoleLines -After $logStart)
+                if (-not ($printed -contains "mrf: no file is at $path, loose or in an archive: nothing to reload")) { return New-MRFResult fail "no error: $($printed -join '; ')" }
+                if ($printed -match "^mrf: reload(ing|ed) ") { return New-MRFResult fail "it reloaded anyway: $($printed -join '; ')" }
+                if (Test-MRFLine (Get-MRFProbe "done") "path $path") { return New-MRFResult fail "a reload was requested" }
+                New-MRFResult pass ($printed -join "; ")
             }
         }
     }

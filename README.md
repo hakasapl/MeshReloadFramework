@@ -109,7 +109,7 @@ without it.
 
 | Command | Does |
 | --- | --- |
-| `mrf reload <target>` | Reloads it: everything that shows the mesh, the reference, or what comes from the base, as `MRF_ReloadMesh`, `MRF_ReloadReference` and `MRF_ReloadBase`. |
+| `mrf reload <target>` | Reloads it: everything that shows the mesh, the reference, or what comes from the base, as `MRF_ReloadMesh`, `MRF_ReloadReference` and `MRF_ReloadBase`. Says so and reloads nothing when no file is at a path, loose or in an archive (a typo). |
 | `mrf watch <target>` | Reloads it that way each time a loose file of its meshes changes, as `MRF_WatchMesh`, `MRF_WatchReference` and `MRF_WatchBase`. Says the watch is unsupported when the game reads none of its meshes from a loose file. |
 | `mrf unwatch <target>` | Stops that watch. |
 | `mrf unwatchall` | Stops every watch, the ones other plugins and scripts made too. |

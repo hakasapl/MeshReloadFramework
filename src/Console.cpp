@@ -127,6 +127,10 @@ namespace {
 
     void reloadTarget(const Target& target)
     {
+        if (target.kind == Target::Kind::MESH && !Paths::exists(target.path)) {
+            print(std::format("mrf: no file is at {}, loose or in an archive: nothing to reload", target.path));
+            return;
+        }
         bool isQueued = false;
         switch (target.kind) {
         case Target::Kind::MESH:
