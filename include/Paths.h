@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -23,8 +24,23 @@ namespace MRF::Paths {
 /// @brief Whether the data holds a file at the path, resolved without opening it.
 [[nodiscard]] auto exists(const std::string& path) -> bool;
 
-/// @brief Whether the game reads the path from a loose file, resolved without opening it. Not when an archive has the
-/// file and the loose one came after the game registered the archives' files (they outrank a loose file that was not
-/// there then), nor when a plugin registered a stream of its own for the path.
+/// @brief Where the game reads a path from (sourceOf).
+struct Source {
+    enum class Kind : std::uint8_t {
+        NONE, // No file is at the path.
+        LOOSE, // A loose file.
+        ARCHIVE, // An archive's file: it outranks a loose file the game did not have at startup.
+        PLUGIN, // A stream a plugin registered for the path, which outranks the loose file.
+    };
+
+    Kind kind = Kind::NONE;
+    /// @brief For PLUGIN, the file name of the module the stream's class is in ("PGLite.dll"); empty when unknown.
+    std::string module;
+};
+
+/// @brief Where the game reads the path from, resolved without opening it.
+[[nodiscard]] auto sourceOf(const std::string& path) -> Source;
+
+/// @brief Whether the game reads the path from a loose file (see sourceOf).
 [[nodiscard]] auto readsLooseFile(const std::string& path) -> bool;
 }

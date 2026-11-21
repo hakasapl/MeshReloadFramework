@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <filesystem>
 #include <format>
 
 namespace MRF::Paths {
@@ -106,26 +109,51 @@ auto exists(const std::string& path) -> bool
         && stream;
 }
 
-auto readsLooseFile(const std::string& path) -> bool
+auto sourceOf(const std::string& path) -> Source
 {
     static const REL::Relocation<ResolvePathFn> resolvePath {REL::RelocationID(68484, 69839)};
     RE::BSTSmartPointer<RE::BSResource::Stream> stream; // NOLINT(misc-const-correctness): the resolve fills it.
     if (static_cast<RE::BSResource::ErrorCode>(resolvePath(path.c_str(), stream, false, nullptr))
             != RE::BSResource::ErrorCode::kNone
         || !stream) {
-        return false;
+        return {};
     }
 
     // A loose file's stream is the game's own class; an archive's is one of these, and a plugin's own (a stream it
-    // registered for the path) has its vtable outside the game's.
+    // registered for the path) has its vtable in the plugin's module.
     static const std::array archiveStreams {
         REL::Relocation<std::uintptr_t>(RE::VTABLE_BSResource__ArchiveStream[0]).address(),
         REL::Relocation<std::uintptr_t>(RE::VTABLE_BSResource__CompressedArchiveStream[0]).address(),
     };
     const auto vtable = *reinterpret_cast<const std::uintptr_t*>(stream.get());
+    if (std::ranges::find(archiveStreams, vtable) != archiveStreams.end()) {
+        return {.kind = Source::Kind::ARCHIVE};
+    }
     const auto rdata = REL::Module::get().segment(REL::Segment::rdata);
-    return vtable >= rdata.address() && vtable < rdata.address() + rdata.size()
-        && std::ranges::find(archiveStreams, vtable) == archiveStreams.end();
+    if (vtable >= rdata.address() && vtable < rdata.address() + rdata.size()) {
+        return {.kind = Source::Kind::LOOSE};
+    }
+
+    Source plugin {.kind = Source::Kind::PLUGIN};
+    REX::W32::MEMORY_BASIC_INFORMATION memory {};
+    if (REX::W32::VirtualQuery(reinterpret_cast<const void*>(vtable), &memory, sizeof(memory)) != 0
+        && memory.allocationBase != nullptr) {
+        constexpr std::size_t CAPACITY = 32768; // The longest path Windows takes.
+        std::wstring file(CAPACITY, L'\0');
+        file.resize(REX::W32::GetModuleFileNameW(static_cast<REX::W32::HMODULE>(memory.allocationBase), file.data(),
+                                                 static_cast<std::uint32_t>(file.size())));
+        try {
+            plugin.module = std::filesystem::path(file).filename().string();
+        } catch (const std::exception&) {
+            plugin.module.clear(); // A name the narrow code page cannot spell.
+        }
+    }
+    return plugin;
+}
+
+auto readsLooseFile(const std::string& path) -> bool
+{
+    return sourceOf(path).kind == Source::Kind::LOOSE;
 }
 
 }

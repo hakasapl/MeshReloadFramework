@@ -110,7 +110,7 @@ without it.
 | Command | Does |
 | --- | --- |
 | `mrf reload <target>` | Reloads it: everything that shows the mesh, the reference, or what comes from the base, as `MRF_ReloadMesh`, `MRF_ReloadReference` and `MRF_ReloadBase`. Says so and reloads nothing when no file is at a path, loose or in an archive (a typo). |
-| `mrf watch <target>` | Reloads it that way each time a loose file of its meshes changes, as `MRF_WatchMesh`, `MRF_WatchReference` and `MRF_WatchBase`. Says the watch is unsupported when the game reads none of its meshes from a loose file. |
+| `mrf watch <target>` | Reloads it that way each time a loose file of its meshes changes, as `MRF_WatchMesh`, `MRF_WatchReference` and `MRF_WatchBase`. Says the watch is unsupported when the game reads none of its meshes from a loose file, and why for each: no file, only an archive's, an archive's that outranks a loose file the game did not have at startup, or a stream a plugin registered, named by its DLL (a runtime patcher such as PGLite serves its meshes so). |
 | `mrf unwatch <target>` | Stops that watch. |
 | `mrf unwatchall` | Stops every watch, the ones other plugins and scripts made too. |
 | `mrf reload` | Reloads the selected reference. |

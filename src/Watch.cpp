@@ -209,6 +209,29 @@ auto describe(const Target& target) -> std::string
     return target.path;
 }
 
+auto refusal(std::string_view path) -> std::string
+{
+    const auto normalized = Paths::normalize(path);
+    if (normalized.empty()) {
+        return "it is no path";
+    }
+    const bool isLoose = stampOf(dataFolder() / normalized).exists;
+    const auto source = Paths::sourceOf(normalized);
+    switch (source.kind) {
+    case Paths::Source::Kind::LOOSE:
+        return isLoose ? std::string() : "no loose file is at it";
+    case Paths::Source::Kind::ARCHIVE:
+        return isLoose ? "the game reads it from an archive, which outranks a loose file the game did not have at startup"
+                       : "it is only in an archive, not a loose file";
+    case Paths::Source::Kind::PLUGIN:
+        return std::format("the game reads it from a stream {} registered{}",
+                           source.module.empty() ? "a plugin" : source.module, isLoose ? ", not the loose file" : "");
+    case Paths::Source::Kind::NONE:
+        break;
+    }
+    return "no file is at it";
+}
+
 auto watchMesh(std::string_view path) -> std::size_t
 {
     auto normalized = Paths::normalize(path);

@@ -153,6 +153,38 @@ namespace {
         }
     }
 
+    /// @brief Why a watch was refused, path by path: no file, an archive's, or a plugin's stream and whose.
+    auto refusalOf(const Target& target) -> std::string
+    {
+        if (target.kind == Target::Kind::MESH) {
+            return std::format("mrf: watching {} is unsupported: {}", target.path, Watch::refusal(target.path));
+        }
+        const auto paths = target.kind == Target::Kind::REFERENCE ? Reload::referencePaths(target.formID)
+                                                                  : Reload::basePaths(target.formID);
+        if (paths.empty()) {
+            return std::format("mrf: watching {} is unsupported: it shows no mesh a reload covers (no 3D, or "
+                               "disabled)",
+                               Watch::describe(target));
+        }
+        constexpr std::size_t LISTED = 4;
+        std::string reasons;
+        std::size_t listed = 0;
+        for (const auto& path : paths) {
+            const auto reason = Watch::refusal(path);
+            if (reason.empty()) {
+                continue;
+            }
+            if (listed == LISTED) {
+                reasons += std::format("; and {} more", paths.size() - LISTED);
+                break;
+            }
+            reasons += std::format("{}{}: {}", listed == 0 ? "" : "; ", path, reason);
+            listed++;
+        }
+        return std::format("mrf: watching {} is unsupported, as the game reads none of its meshes from a loose file: {}",
+                           Watch::describe(target), reasons);
+    }
+
     void watchTarget(const Target& target)
     {
         std::size_t files = 0;
@@ -168,13 +200,7 @@ namespace {
             break;
         }
         if (files == 0) {
-            print(target.kind == Target::Kind::MESH
-                      ? std::format("mrf: watching {} is unsupported: it is not a loose file the game reads (only "
-                                    "loose files it had at startup are, and not an archive's file)",
-                                    target.path)
-                      : std::format("mrf: watching {} is unsupported: the game reads none of its meshes from a loose "
-                                    "file (only loose files it had at startup are, and not archives' files)",
-                                    Watch::describe(target)));
+            print(refusalOf(target));
             return;
         }
         if (std::ranges::find(s_watched, target) == s_watched.end()) {

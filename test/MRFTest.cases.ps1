@@ -889,19 +889,30 @@ $MRFCases = @(
         }
     }
     @{ Name = "console-watch-unsupported"; Row = "mrf watch <target>"; Scene = "Town"; Test = {
-            # A mesh that is not a loose file the game reads: the console says it is unsupported.
+            # A mesh the game does not read from a loose file: the console says why, path by path. Only in an archive,
+            # for the static and for the reference; then the static's path served through the test plugin's stream,
+            # which outranks any file, as a runtime patcher's does: the console names the plugin.
             $subject = Find-MRFReference -Filter "STAT" -Exclude "marker|fx|water|\.bto$" -First 40 | Where-Object {
-                (Get-MRFProbe "loose $($_.Path)") -match " none$"
+                (Get-MRFProbe "loose $($_.Path)") -match " none$" -and (Get-MRFProbe "served $($_.Path)") -match " no$"
             } | Select-Object -First 1
-            if (-not $subject) { return New-MRFResult skip "no static nearby without a loose file" }
+            if (-not $subject) { return New-MRFResult skip "no static nearby without a loose file whose mesh was not served" }
+            $path = $subject.Path
             Invoke-MRFConsole {
                 $logStart = Get-MRFLogCount
-                Invoke-MRF -Command @("consoletype mrf watch $($subject.Path)", "consoletype mrf watch $($subject.Id)") | Out-Null
+                Invoke-MRF -Command @("consoletype mrf watch $path", "consoletype mrf watch $($subject.Id)") | Out-Null
+                Start-Sleep -Milliseconds 500
+                Invoke-MRF -Command @("serve $path|$path", "consoletype mrf watch $path") | Out-Null
                 Start-Sleep -Milliseconds 500
                 $printed = @(Get-MRFConsoleLines -After $logStart)
-                $unsupported = @($printed | Where-Object { $_ -match "^mrf: watching .+ is unsupported" })
-                if ($unsupported.Count -ne 2) { return New-MRFResult fail "expected two unsupported messages: $($printed -join '; ')" }
-                New-MRFResult pass ($unsupported -join "; ")
+                # The reference may show addon nodes besides its mesh, each with its reason.
+                $expected = @(
+                    "^$([regex]::Escape("mrf: watching $path is unsupported: it is only in an archive, not a loose file"))$",
+                    "^$([regex]::Escape("mrf: watching the reference $($subject.Id) is unsupported, as the game reads none of its meshes from a loose file: ")).*$([regex]::Escape("${path}: it is only in an archive, not a loose file"))",
+                    "^$([regex]::Escape("mrf: watching $path is unsupported: the game reads it from a stream MRFTest.dll registered"))$"
+                )
+                $missing = @($expected | Where-Object { $pattern = $_; -not @($printed | Where-Object { $_ -match $pattern }).Count })
+                if ($missing.Count) { return New-MRFResult fail "missing $($missing.Count) of the 3 messages -- printed: $($printed -join ' | ')" }
+                New-MRFResult pass ($printed -join "; ")
             }
         }
     }

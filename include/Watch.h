@@ -42,6 +42,10 @@ auto watchReference(std::uint32_t formID) -> std::size_t;
 /// MRF_ReloadBase does when one changes. The number of files watched.
 auto watchBase(std::uint32_t formID) -> std::size_t;
 
+/// @brief Thread-safe: why the path's file is not watched, for messages ("the game reads it from a stream PGLite.dll
+/// registered, not the loose file"); empty when it would be.
+[[nodiscard]] auto refusal(std::string_view path) -> std::string;
+
 /// @brief Thread-safe: stops the watch. False when it was not watched.
 auto unwatch(const Target& target) -> bool;
 
