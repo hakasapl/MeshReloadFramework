@@ -7,7 +7,8 @@
     CommonLibSSE-NG resolves addresses and struct layouts at runtime, so a single
     MeshReloadFramework.dll serves every supported Skyrim runtime - there are no per-flavor
     builds. The built DLL and PDB, plus everything in the package/ folder, are copied into
-    dist/SKSE/Plugins.
+    dist/SKSE/Plugins. The Papyrus scripts in papyrus/ (compiled by buildPapyrus.ps1 and committed)
+    go to dist/Scripts and their sources to dist/Source/Scripts.
 
 .PARAMETER Config
     CMake build configuration. Defaults to RelWithDebInfo.
@@ -29,6 +30,7 @@ $RepoRoot = $PSScriptRoot
 $BuildDir = Join-Path $RepoRoot "buildRel"
 $DistRoot = Join-Path $RepoRoot "dist"
 $PackageDir = Join-Path $RepoRoot "package"
+$PapyrusDir = Join-Path $RepoRoot "papyrus"
 $PluginName = "MeshReloadFramework"
 
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -125,6 +127,14 @@ else {
 if (Test-Path $PackageDir) {
     Copy-Item -Path (Join-Path $PackageDir "*") -Destination $distDir -Recurse -Force
 }
+
+Write-Step "Staging the Papyrus scripts into $DistRoot"
+foreach ($source in Get-ChildItem -Path (Join-Path $PapyrusDir "Source\Scripts") -Filter "*.psc") {
+    if (-not (Test-Path (Join-Path $PapyrusDir "Scripts\$($source.BaseName).pex"))) {
+        throw "$($source.BaseName).pex is missing from papyrus\Scripts: run buildPapyrus.ps1 and commit it."
+    }
+}
+Copy-Item -Path (Join-Path $PapyrusDir "*") -Destination $DistRoot -Recurse -Force
 
 Write-Step "Done. Artifacts staged in $DistRoot"
 Get-ChildItem -Path $DistRoot -Recurse -File | ForEach-Object {

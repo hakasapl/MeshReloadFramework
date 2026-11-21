@@ -2525,6 +2525,235 @@ Fn frameworkExport(const char* exportName)
     return module ? reinterpret_cast<Fn>(GetProcAddress(module, exportName)) : nullptr;
 }
 
+// ---------------------------------------------------------------------------------------------------------- papyrus
+
+// The framework's script, called through the VM as a script calls it. The VM answers a frame or more later, so a call
+// leaves "pending" for its function and the answer replaces it; "probe papyrus <function>" reads it.
+constexpr const char* FRAMEWORK_SCRIPT = "MeshReloadFramework";
+
+std::mutex s_papyrusMutex;
+std::map<std::string, std::string> s_papyrusResults;
+
+void setPapyrusResult(const std::string& function, const std::string& text)
+{
+    const std::scoped_lock lock(s_papyrusMutex);
+    s_papyrusResults[function] = function + " " + text;
+}
+
+std::string papyrusValue(const RE::BSScript::Variable& value)
+{
+    if (value.IsBool()) {
+        return value.GetBool() ? "true" : "false";
+    }
+    if (value.IsString()) {
+        return std::string(value.GetString());
+    }
+    if (value.IsObject() && !value.IsNoneObject()) {
+        const auto* const form = value.Unpack<RE::TESForm*>();
+        return form ? std::format("{:08X}", form->GetFormID()) : "none";
+    }
+    return "none";
+}
+
+class PapyrusResult final : public RE::BSScript::IStackCallbackFunctor {
+public:
+    explicit PapyrusResult(std::string function) : m_function(std::move(function)) {}
+
+    void operator()(RE::BSScript::Variable result) override
+    {
+        if (!result.IsArray()) {
+            setPapyrusResult(m_function, papyrusValue(result));
+            return;
+        }
+        const auto array = result.GetArray();
+        const std::uint32_t size = array ? array->size() : 0;
+        std::string text = "returned";
+        for (std::uint32_t i = 0; i < size; ++i) {
+            text += "\n  " + papyrusValue((*array)[i]);
+        }
+        setPapyrusResult(m_function, text + std::format("\n  total {}", size));
+    }
+
+    void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+
+private:
+    std::string m_function;
+};
+
+bool isFrameworkScriptLoaded()
+{
+    auto* const vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+    RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> type;
+    return vm != nullptr && vm->GetScriptObjectType(FRAMEWORK_SCRIPT, type) && type;
+}
+
+std::string callPapyrus(const std::string& function, const std::string& argument)
+{
+    if (!isFrameworkScriptLoaded()) {
+        return "no script: MeshReloadFramework.pex is not in Data\\Scripts";
+    }
+    RE::BSScript::IFunctionArguments* args = nullptr;
+    if (function == "MRF_ReloadMesh" || function == "MRF_GetLoadedModels" || function == "MRF_GetLoadedModelForms"
+        || function == "MRF_WatchMesh" || function == "MRF_UnwatchMesh") {
+        args = RE::MakeFunctionArguments(std::string(argument));
+    } else if (function == "MRF_ReloadReference" || function == "MRF_WatchReference" || function == "MRF_UnwatchReference") {
+        args = RE::MakeFunctionArguments(RE::TESForm::LookupByID<RE::TESObjectREFR>(parseID(argument)));
+    } else if (function == "MRF_ReloadBase" || function == "MRF_WatchBase" || function == "MRF_UnwatchBase") {
+        args = RE::MakeFunctionArguments(RE::TESForm::LookupByID(parseID(argument)));
+    } else {
+        return "unknown function " + function;
+    }
+
+    setPapyrusResult(function, "pending");
+    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback(new PapyrusResult(function));
+    if (!RE::BSScript::Internal::VirtualMachine::GetSingleton()->DispatchStaticCall(FRAMEWORK_SCRIPT, function.c_str(), args, callback)) {
+        setPapyrusResult(function, "not dispatched");
+        return std::format("{}.{}({}) not dispatched", FRAMEWORK_SCRIPT, function, argument);
+    }
+    return std::format("{}.{}({}) dispatched", FRAMEWORK_SCRIPT, function, argument);
+}
+
+std::string probePapyrus(const std::string& function)
+{
+    if (!isFrameworkScriptLoaded()) {
+        return "papyrus no script";
+    }
+    if (function.empty()) {
+        return "papyrus script loaded";
+    }
+    const std::scoped_lock lock(s_papyrusMutex);
+    const auto found = s_papyrusResults.find(function);
+    return found != s_papyrusResults.end() ? found->second : "papyrus script loaded, " + function + " not called";
+}
+
+// ---------------------------------------------------------------------------------------------------------- done
+
+// What the framework's done callback and its mod events reported since the last "donereset", in order.
+std::mutex s_doneMutex;
+std::vector<std::string> s_done;
+std::vector<std::string> s_modEvents;
+
+void recordDone(const MRF_ReloadDone& done, void*)
+{
+    const std::scoped_lock lock(s_doneMutex);
+    for (std::uint32_t i = 0; i < done.pathCount; ++i) {
+        s_done.push_back(std::string("path ") + done.paths[i]);
+    }
+    for (std::uint32_t i = 0; i < done.referenceCount; ++i) {
+        s_done.push_back(std::format("reference {:08X}", done.references[i]));
+    }
+    for (std::uint32_t i = 0; i < done.baseCount; ++i) {
+        s_done.push_back(std::format("base {:08X}", done.bases[i]));
+    }
+}
+
+class ModEventSink final : public RE::BSTEventSink<SKSE::ModCallbackEvent> {
+public:
+    RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* event, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override
+    {
+        if (event != nullptr && std::string_view(event->eventName.c_str()).starts_with("MRF_")) {
+            const std::scoped_lock lock(s_doneMutex);
+            s_modEvents.push_back(std::format("{}|{}|{:08X}", event->eventName.c_str(), event->strArg.c_str(),
+                                              event->sender ? event->sender->GetFormID() : 0));
+        }
+        return RE::BSEventNotifyControl::kContinue;
+    }
+};
+
+void listenForDone()
+{
+    if (const auto fn = frameworkExport<MRF_RegisterReloadDoneCallbackFn>("MRF_RegisterReloadDoneCallback")) {
+        fn(recordDone, nullptr);
+    }
+    static ModEventSink sink;
+    if (auto* const source = SKSE::GetModCallbackEventSource()) {
+        source->AddEventSink(&sink);
+    }
+}
+
+std::string probeRecorded(const char* name, const std::vector<std::string>& lines, const std::string& filter)
+{
+    const std::scoped_lock lock(s_doneMutex);
+    std::string text = name;
+    for (const auto& line : lines) {
+        if (lower(line).find(lower(filter)) != std::string::npos) {
+            text += "\n  " + line;
+        }
+    }
+    return text + std::format("\n  total {}", lines.size());
+}
+
+// ---------------------------------------------------------------------------------------------------------- console
+
+// Types a line in the console as its menu does: through the ExecuteCommand callback of the menu's delegate.
+std::string typeInConsole(const std::string& line)
+{
+    auto* const ui = RE::UI::GetSingleton();
+    const auto menu = ui ? ui->GetMenu(RE::Console::MENU_NAME) : nullptr;
+    if (!menu || !menu->fxDelegate) {
+        return "no console menu: open it first";
+    }
+    for (auto& entry : menu->fxDelegate->callbacks) {
+        if (std::string_view(entry.first.c_str()) != "ExecuteCommand") {
+            continue;
+        }
+        RE::GFxValue value;
+        value.SetString(line.c_str());
+        const RE::FxDelegateArgs args(RE::GFxValue(), entry.second.handler.get(), menu->uiMovie.get(), &value, 1);
+        entry.second.callback(args);
+        return "typed " + line;
+    }
+    return "the console menu has no ExecuteCommand callback";
+}
+
+// The game hour global: the calendar's day count stands still while the console pauses the game.
+std::string probeGameHour()
+{
+    const auto* const calendar = RE::Calendar::GetSingleton();
+    const auto* const hour = calendar ? calendar->gameHour : nullptr;
+    return hour ? std::format("gamehour {:.2f}", hour->value) : "gamehour none";
+}
+
+// ---------------------------------------------------------------------------------------------------------- loose files
+
+// Data next to the game's executable, through the file system the game sees (a mod manager's virtual one: a file
+// written here lands in MO2's overwrite).
+std::filesystem::path dataFolder()
+{
+    std::wstring executable(32768, L'\0');
+    executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+    return std::filesystem::path(executable).parent_path() / "Data";
+}
+
+std::string writeLoose(const std::string& path, const std::string& file)
+{
+    const auto target = dataFolder() / lower(path);
+    std::error_code error;
+    std::filesystem::create_directories(target.parent_path(), error);
+    std::filesystem::copy_file(file, target, std::filesystem::copy_options::overwrite_existing, error);
+    if (error) {
+        return std::format("writeloose {} failed: {}", path, error.message());
+    }
+    return std::format("wrote {} ({} bytes)", path, std::filesystem::file_size(target, error));
+}
+
+std::string removeLoose(const std::string& path)
+{
+    const auto meshes = dataFolder() / "meshes";
+    auto target = dataFolder() / lower(path);
+    std::error_code error;
+    if (!std::filesystem::remove(target, error)) {
+        return std::format("removeloose {}: no file", path);
+    }
+    // The folders the write made, once empty; a folder with files stays.
+    for (auto folder = target.parent_path(); folder != meshes && folder.has_parent_path(); folder = folder.parent_path()) {
+        if (!std::filesystem::is_empty(folder, error) || !std::filesystem::remove(folder, error)) {
+            break;
+        }
+    }
+    return "removed " + path;
+}
+
 std::string playerState()
 {
     auto* const player = RE::PlayerCharacter::GetSingleton();
@@ -2592,6 +2821,16 @@ const std::map<std::string, std::pair<Command, const char*>>& probes()
         {"holders", {[](const Arguments& a) { return probeHolders(a.at(0)); }, "<path>: references whose 3D holds the master"}},
         {"entry", {[](const Arguments& a) { return probeEntry(a.at(0)); }, "<path>: database entry state and node"}},
         {"loaded", {[](const Arguments& a) { return probeLoaded(a.at(0)); }, "[filter]: MRF_ForEachLoadedModel"}},
+        {"papyrus", {[](const Arguments& a) { return probePapyrus(a.at(0)); }, "[function]: what the last papyrus call of it returned, or whether the script loads"}},
+        {"done", {[](const Arguments& a) { return probeRecorded("done", s_done, a.at(0)); }, "[filter]: what MRF_RegisterReloadDoneCallback reported since donereset"}},
+        {"modevents", {[](const Arguments& a) { return probeRecorded("modevents", s_modEvents, a.at(0)); }, "[filter]: the MRF_ mod events since donereset, name|strArg|sender"}},
+        {"gamehour", {[](const Arguments&) { return probeGameHour(); }, "the GameHour global"}},
+        {"served", {[](const Arguments& a) { return std::format("served {} {}", lower(a.at(0)), s_originals.contains(lower(a.at(0))) ? "yes" : "no"); }, "<path>: whether serve or restore put the path in the resource registry, which outranks loose files"}},
+        {"loose", {[](const Arguments& a) {
+                       std::error_code error;
+                       return std::format("loose {} {}", a.at(0), std::filesystem::exists(dataFolder() / lower(a.at(0)), error) ? "exists" : "none");
+                   },
+                   "<path>: whether a loose file is at Data\\<path>"}},
         {"audit", {[](const Arguments& a) { return probeAudit(a.at(0)); }, "[all]: held database entries the framework does not report"}},
         {"effects", {[](const Arguments& a) { return probeEffects(a.at(0)); }, "[filter]: playing art, shader and summon effects"}},
         {"animobjects", {[](const Arguments& a) { return probeAnimationObjects(a.at(0)); }, "[filter]: animation objects"}},
@@ -2667,6 +2906,69 @@ const std::map<std::string, std::pair<Command, const char*>>& commands()
                       return std::format("MRF_ReloadBase({}) = {}", a.at(0), fn && fn(a.id(0)));
                   },
                   "<form>: MRF_ReloadBase"}},
+        {"watch", {[](const Arguments& a) {
+                       const auto fn = frameworkExport<MRF_WatchMeshFn>("MRF_WatchMesh");
+                       return std::format("MRF_WatchMesh({}) = {}", a.at(0), fn && fn(a.at(0).c_str()));
+                   },
+                   "<path>: MRF_WatchMesh"}},
+        {"unwatch", {[](const Arguments& a) {
+                         const auto fn = frameworkExport<MRF_UnwatchMeshFn>("MRF_UnwatchMesh");
+                         return std::format("MRF_UnwatchMesh({}) = {}", a.at(0), fn && fn(a.at(0).c_str()));
+                     },
+                     "<path>: MRF_UnwatchMesh"}},
+        {"watchref", {[](const Arguments& a) {
+                          const auto fn = frameworkExport<MRF_WatchReferenceFn>("MRF_WatchReference");
+                          return std::format("MRF_WatchReference({}) = {}", a.at(0), fn && fn(a.id(0)));
+                      },
+                      "<ref>: MRF_WatchReference"}},
+        {"unwatchref", {[](const Arguments& a) {
+                            const auto fn = frameworkExport<MRF_UnwatchReferenceFn>("MRF_UnwatchReference");
+                            return std::format("MRF_UnwatchReference({}) = {}", a.at(0), fn && fn(a.id(0)));
+                        },
+                        "<ref>: MRF_UnwatchReference"}},
+        {"watchbase", {[](const Arguments& a) {
+                           const auto fn = frameworkExport<MRF_WatchBaseFn>("MRF_WatchBase");
+                           return std::format("MRF_WatchBase({}) = {}", a.at(0), fn && fn(a.id(0)));
+                       },
+                       "<form>: MRF_WatchBase"}},
+        {"unwatchbase", {[](const Arguments& a) {
+                             const auto fn = frameworkExport<MRF_UnwatchBaseFn>("MRF_UnwatchBase");
+                             return std::format("MRF_UnwatchBase({}) = {}", a.at(0), fn && fn(a.id(0)));
+                         },
+                         "<form>: MRF_UnwatchBase"}},
+        {"donestop", {[](const Arguments&) {
+                          const auto fn = frameworkExport<MRF_UnregisterReloadDoneCallbackFn>("MRF_UnregisterReloadDoneCallback");
+                          return std::format("MRF_UnregisterReloadDoneCallback = {}", fn && fn(recordDone, nullptr));
+                      },
+                      "unregisters the done callback probe done reads"}},
+        {"donestart", {[](const Arguments&) {
+                           const auto fn = frameworkExport<MRF_RegisterReloadDoneCallbackFn>("MRF_RegisterReloadDoneCallback");
+                           return std::format("MRF_RegisterReloadDoneCallback = {}", fn && fn(recordDone, nullptr));
+                       },
+                       "registers it again"}},
+        {"donereset", {[](const Arguments&) {
+                           const std::scoped_lock lock(s_doneMutex);
+                           s_done.clear();
+                           s_modEvents.clear();
+                           return std::string("done reset");
+                       },
+                       "forgets what the done callback and the mod events reported"}},
+        {"consoletype", {[](const Arguments& a) { return typeInConsole(a.rest); }, "<line>: types the line in the open console, through its menu; mrf logs what it prints"}},
+        {"writeloose", {[](const Arguments& a) { return writeLoose(a.at(0), a.at(1)); }, "<path>|<file>: copies a local file to Data\\<path>"}},
+        {"removeloose", {[](const Arguments& a) { return removeLoose(a.at(0)); }, "<path>: removes Data\\<path> and the folders it leaves empty"}},
+        {"setmodel", {[](const Arguments& a) {
+                          auto* const form = RE::TESForm::LookupByID(a.id(0));
+                          auto* const model = form ? form->As<RE::TESModel>() : nullptr;
+                          if (model == nullptr) {
+                              return std::string("setmodel: no form with a model");
+                          }
+                          const std::string old = model->GetModel() ? model->GetModel() : "";
+                          model->SetModel(a.at(1).c_str());
+                          return std::format("setmodel {:08X} {} (was {})", form->GetFormID(), a.at(1), old);
+                      },
+                      "<form>|<model>: sets the form's model path, relative to meshes\\ as records spell it"}},
+        {"papyrus", {[](const Arguments& a) { return callPapyrus(a.at(0), a.at(1)); },
+                     "<function>|<argument>: calls MeshReloadFramework.<function> through the VM; probe papyrus reads what it returned"}},
         {"console", {[](const Arguments& a) {
                          console(a.rest);
                          return "console " + a.rest;
@@ -3169,6 +3471,7 @@ void onMessage(SKSE::MessagingInterface::Message* message)
         return;
     }
     if (message->type == SKSE::MessagingInterface::kDataLoaded) {
+        listenForDone();
         s_isDataLoaded = true;
         out("@dataLoaded");
     } else if (message->type == SKSE::MessagingInterface::kPostLoadGame) {

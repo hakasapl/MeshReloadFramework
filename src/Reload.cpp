@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -76,7 +77,26 @@ namespace {
     };
 
     /// @brief What a pass reloads.
+    /// @brief What callers asked for, reported to the done callbacks once the framework is done with it. The framework's
+    /// own requests again (a pinned path's retry, a stale reference's) are not in it.
+    struct Asked {
+        PathSet paths;
+        std::unordered_set<std::uint32_t> references;
+        std::unordered_set<std::uint32_t> bases;
+
+        [[nodiscard]] auto empty() const -> bool { return paths.empty() && references.empty() && bases.empty(); }
+
+        void merge(Asked& other)
+        {
+            paths.merge(other.paths);
+            references.merge(other.references);
+            bases.merge(other.bases);
+        }
+    };
+
     struct Selection {
+        /// @brief What the callers whose requests the pass took asked for.
+        Asked asked;
         /// @brief The changed paths: everything that shows one reloads, and the purge has to free them.
         PathSet paths;
         /// @brief References reloaded for the paths given, whatever those serve (requests and earlier passes'
@@ -1213,6 +1233,7 @@ namespace {
         PathSet paths;
         std::vector<std::uint32_t> references;
         std::vector<std::uint32_t> bases;
+        Asked asked;
     };
 
     struct StaleEntry {
@@ -1235,6 +1256,10 @@ namespace {
     bool s_isWatchingHeads = false; // Main thread.
     std::unordered_map<std::string, unsigned> s_pinnedRetries; // Main thread.
     unsigned s_followUpsLeft = 0; // Main thread.
+    Asked s_waiting; // Main thread: requests a pass took that wait for what it left for later.
+    PathSet s_retrying; // Main thread: paths a pass booked a retry for, until a pass that requests them again ends.
+    std::mutex s_callbackMutex;
+    std::vector<std::pair<MRF_ReloadDoneCallback, void*>> s_callbacks;
     // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
     void keepStale(const StaleReference& stale,
@@ -1276,6 +1301,136 @@ namespace {
         return stale;
     }
 
+    // Done reports. A request is done once the pass that took it ran and nothing it asked for is left for later: no
+    // retry is booked for its path, and no stale reference waits with it.
+
+    /// @brief Whether a reference shows a path a retry is booked for.
+    auto showsRetrying(RE::TESObjectREFR& reference) -> bool
+    {
+        return !s_retrying.empty() && std::ranges::any_of(shownModels(reference), [](const auto& shown) -> bool {
+            return s_retrying.contains(shown.path);
+        });
+    }
+
+    auto isPathWaiting(const std::string& path) -> bool
+    {
+        return s_retrying.contains(path) || std::ranges::any_of(s_stale, [&path](const auto& entry) -> bool {
+            return entry.second.reference.paths.contains(path);
+        });
+    }
+
+    auto isReferenceWaiting(std::uint32_t formID) -> bool
+    {
+        auto* const reference = RE::TESForm::LookupByID<RE::TESObjectREFR>(formID);
+        return reference != nullptr
+            && (showsRetrying(*reference) || std::ranges::any_of(s_stale, [reference](const auto& entry) -> bool {
+                    return entry.second.reference.handle.get().get() == reference;
+                }));
+    }
+
+    auto isBaseWaiting(std::uint32_t formID) -> bool
+    {
+        const auto isOfBase = [formID](const RE::TESObjectREFR& reference) -> bool {
+            const auto* const base = reference.GetBaseObject();
+            return base != nullptr && base->GetFormID() == formID;
+        };
+        if (std::ranges::any_of(s_stale, [&isOfBase](const auto& entry) -> bool {
+                const auto reference = entry.second.reference.handle.get();
+                return reference && isOfBase(*reference);
+            })) {
+            return true;
+        }
+        if (s_retrying.empty()) {
+            return false;
+        }
+
+        // Art, grass and addon nodes are requested by their path; the other forms' references wait with their paths.
+        const auto* const form = RE::TESForm::LookupByID(formID);
+        const auto* const model = form != nullptr ? form->As<RE::TESModel>() : nullptr;
+        if (model != nullptr && s_retrying.contains(Paths::model(*model))) {
+            return true;
+        }
+        bool isWaiting = false;
+        forEachLoadedReference([&](RE::TESObjectREFR& reference) -> void {
+            isWaiting = isWaiting || (isOfBase(reference) && showsRetrying(reference));
+        });
+        return isWaiting;
+    }
+
+    /// @brief Calls the done callbacks with the requests, sorted.
+    void notifyDone(const Asked& done)
+    {
+        std::vector<const char*> paths;
+        paths.reserve(done.paths.size());
+        for (const auto& path : done.paths) {
+            paths.push_back(path.c_str());
+        }
+        std::ranges::sort(paths, [](const char* left, const char* right) -> bool {
+            return std::string_view(left) < std::string_view(right);
+        });
+        std::vector<std::uint32_t> references(done.references.begin(), done.references.end());
+        std::vector<std::uint32_t> bases(done.bases.begin(), done.bases.end());
+        std::ranges::sort(references);
+        std::ranges::sort(bases);
+        const MRF_ReloadDone report {
+            .paths = paths.data(),
+            .pathCount = static_cast<std::uint32_t>(paths.size()),
+            .references = references.data(),
+            .referenceCount = static_cast<std::uint32_t>(references.size()),
+            .bases = bases.data(),
+            .baseCount = static_cast<std::uint32_t>(bases.size()),
+        };
+
+        std::vector<std::pair<MRF_ReloadDoneCallback, void*>> callbacks;
+        {
+            const std::scoped_lock lock(s_callbackMutex);
+            callbacks = s_callbacks;
+        }
+        for (const auto& registered : callbacks) {
+            {
+                // One that an earlier callback of this report unregistered is not called.
+                const std::scoped_lock lock(s_callbackMutex);
+                if (std::ranges::find(s_callbacks, registered) == s_callbacks.end()) {
+                    continue;
+                }
+            }
+            try {
+                registered.first(report, registered.second);
+            } catch (const std::exception& e) {
+                Logger::error("A reload done callback threw: {}", e.what());
+            } catch (...) {
+                Logger::error("A reload done callback threw");
+            }
+        }
+    }
+
+    /// @brief Adds what a pass took to the waiting requests and reports those that no longer wait: a frame later, once
+    /// the actors the pass rebuilt built their parts at their update, or at once when the game they were asked in ends.
+    void finishRequests(Asked asked,
+                        bool isReportedNow = false)
+    {
+        s_waiting.merge(asked);
+        std::ignore = staleReferences(false); // Drops the stale references that lost their 3D since.
+        Asked done;
+        std::erase_if(s_waiting.paths, [&done](const std::string& path) -> bool {
+            return !isPathWaiting(path) && done.paths.insert(path).second;
+        });
+        std::erase_if(s_waiting.references, [&done](std::uint32_t formID) -> bool {
+            return !isReferenceWaiting(formID) && done.references.insert(formID).second;
+        });
+        std::erase_if(s_waiting.bases, [&done](std::uint32_t formID) -> bool {
+            return !isBaseWaiting(formID) && done.bases.insert(formID).second;
+        });
+        if (done.empty()) {
+            return;
+        }
+        if (isReportedNow) {
+            notifyDone(done);
+        } else {
+            Frame::addTask([done = std::move(done)] -> void { notifyDone(done); });
+        }
+    }
+
     /// @brief A form's requests: its references (all their models), the actor parts, heads and animation objects that
     /// come from it, and the art and grass that show it (their paths, as those have no reference of the form).
     void addBase(const RE::TESForm& form,
@@ -1311,8 +1466,8 @@ namespace {
                  unsigned framesLeft);
     void startFollowUpAfter(unsigned frames);
     void watchHeadsAfter(unsigned frames);
-    void retryPinned(const PathSet& pinned,
-                     const PathSet& requested);
+    auto retryPinned(const PathSet& pinned,
+                     const PathSet& requested) -> PathSet;
     void requestAfter(PathSet paths,
                       unsigned frames);
     auto queue(const std::function<void(Requests&)>& add) -> bool;
@@ -1359,6 +1514,7 @@ namespace {
                 requests = std::exchange(s_requests, {});
                 s_isScheduled = false;
             }
+            selection->asked = std::move(requests.asked);
             selection->paths = std::move(requests.paths);
             for (const auto id : requests.references) {
                 auto* const reference = RE::TESForm::LookupByID<RE::TESObjectREFR>(id);
@@ -1385,6 +1541,7 @@ namespace {
             selection->stale.push_back(std::move(stale));
         }
         if (selection->paths.empty() && selection->stale.empty()) {
+            finishRequests(std::move(selection->asked));
             return;
         }
 
@@ -1464,12 +1621,18 @@ namespace {
             s_followUpsLeft--;
             startFollowUpAfter(backoff(PINNED_RETRY_FIRST_FRAMES, attempts, FOLLOW_UP_FRAMES));
         }
-        retryPinned(result.pinned, selection->paths);
+        // A retry booked for a path is over once a pass that requests the path again ends.
+        const auto retried = retryPinned(result.pinned, selection->paths);
+        for (const auto& path : selection->paths) {
+            s_retrying.erase(path);
+        }
+        s_retrying.insert(retried.begin(), retried.end());
         if (!s_isWatchingHeads && Frame::isHooked()
             && std::ranges::any_of(s_stale, [](const auto& entry) -> bool { return entry.second.isWaitingForHead; })) {
             s_isWatchingHeads = true;
             watchHeadsAfter(HEAD_POLL_FRAMES);
         }
+        finishRequests(std::move(selection->asked));
     }
 
     /// @brief The pinned paths a later pass requests again.
@@ -1505,9 +1668,9 @@ namespace {
 
     /// @brief Requests again, a few times, the paths a holder outside the reload kept through the purge: most let go a
     /// frame or two later (a reference's animation graph, a particle that ends). Waiting for a live explosion to end
-    /// uses up no retry.
-    void retryPinned(const PathSet& pinned,
-                     const PathSet& requested)
+    /// uses up no retry. The paths it booked a retry for.
+    auto retryPinned(const PathSet& pinned,
+                     const PathSet& requested) -> PathSet
     {
         for (const auto& path : requested) {
             if (!pinned.contains(path)) {
@@ -1531,9 +1694,10 @@ namespace {
             }
         }
         if (again.empty() || !Frame::isHooked()) {
-            return;
+            return {};
         }
-        requestAfter(std::move(again), frames);
+        requestAfter(again, frames);
+        return again;
     }
 
     void requestAfter(PathSet paths,
@@ -1653,18 +1817,63 @@ namespace {
 auto requestMesh(std::string_view path) -> bool
 {
     auto normalized = Paths::normalize(path);
-    return !normalized.empty()
-        && queue([&](Requests& requests) -> void { requests.paths.insert(std::move(normalized)); });
+    return !normalized.empty() && queue([&](Requests& requests) -> void {
+        requests.asked.paths.insert(normalized);
+        requests.paths.insert(std::move(normalized));
+    });
 }
 
 auto requestReference(std::uint32_t formID) -> bool
 {
-    return queue([formID](Requests& requests) -> void { requests.references.push_back(formID); });
+    return queue([formID](Requests& requests) -> void {
+        requests.asked.references.insert(formID);
+        requests.references.push_back(formID);
+    });
 }
 
 auto requestBase(std::uint32_t formID) -> bool
 {
-    return queue([formID](Requests& requests) -> void { requests.bases.push_back(formID); });
+    return queue([formID](Requests& requests) -> void {
+        requests.asked.bases.insert(formID);
+        requests.bases.push_back(formID);
+    });
+}
+
+auto referencePaths(std::uint32_t formID) -> std::vector<std::string>
+{
+    auto* const reference = RE::TESForm::LookupByID<RE::TESObjectREFR>(formID);
+    if (reference == nullptr || !isReloadable(*reference)) {
+        return {};
+    }
+    PathSet paths;
+    for (auto& shown : shownModels(*reference)) {
+        paths.insert(std::move(shown.path));
+    }
+    std::vector<std::string> sorted(paths.begin(), paths.end());
+    std::ranges::sort(sorted);
+    return sorted;
+}
+
+auto basePaths(std::uint32_t formID) -> std::vector<std::string>
+{
+    const auto* const form = RE::TESForm::LookupByID(formID);
+    if (form == nullptr) {
+        return {};
+    }
+    Selection selection;
+    addBase(*form, selection);
+    PathSet paths = std::move(selection.paths);
+    for (const auto& stale : selection.stale) {
+        paths.insert(stale.paths.begin(), stale.paths.end());
+    }
+    if (const auto* const model = form->As<RE::TESModel>()) {
+        if (auto path = Paths::model(*model); !path.empty()) {
+            paths.insert(std::move(path));
+        }
+    }
+    std::vector<std::string> sorted(paths.begin(), paths.end());
+    std::ranges::sort(sorted);
+    return sorted;
 }
 
 void registerEvents()
@@ -1680,6 +1889,30 @@ void forgetStale()
 {
     s_stale.clear();
     s_pinnedRetries.clear();
+    s_retrying.clear();
+    finishRequests({}, true);
+}
+
+auto addDoneCallback(MRF_ReloadDoneCallback callback,
+                     void* context) -> bool
+{
+    if (callback == nullptr) {
+        return false;
+    }
+    const std::scoped_lock lock(s_callbackMutex);
+    const std::pair registered {callback, context};
+    if (std::ranges::find(s_callbacks, registered) != s_callbacks.end()) {
+        return false;
+    }
+    s_callbacks.push_back(registered);
+    return true;
+}
+
+auto removeDoneCallback(MRF_ReloadDoneCallback callback,
+                        void* context) -> bool
+{
+    const std::scoped_lock lock(s_callbackMutex);
+    return std::erase(s_callbacks, std::pair {callback, context}) != 0U;
 }
 
 void forEachLoadedModel(void (*callback)(const MRF_LoadedModel& model,

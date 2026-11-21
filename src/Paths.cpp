@@ -3,7 +3,9 @@
 #include "Paths.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdint>
 #include <format>
 
 namespace MRF::Paths {
@@ -102,6 +104,28 @@ auto exists(const std::string& path) -> bool
     return static_cast<RE::BSResource::ErrorCode>(resolvePath(path.c_str(), stream, false, nullptr))
         == RE::BSResource::ErrorCode::kNone
         && stream;
+}
+
+auto readsLooseFile(const std::string& path) -> bool
+{
+    static const REL::Relocation<ResolvePathFn> resolvePath {REL::RelocationID(68484, 69839)};
+    RE::BSTSmartPointer<RE::BSResource::Stream> stream; // NOLINT(misc-const-correctness): the resolve fills it.
+    if (static_cast<RE::BSResource::ErrorCode>(resolvePath(path.c_str(), stream, false, nullptr))
+            != RE::BSResource::ErrorCode::kNone
+        || !stream) {
+        return false;
+    }
+
+    // A loose file's stream is the game's own class; an archive's is one of these, and a plugin's own (a stream it
+    // registered for the path) has its vtable outside the game's.
+    static const std::array archiveStreams {
+        REL::Relocation<std::uintptr_t>(RE::VTABLE_BSResource__ArchiveStream[0]).address(),
+        REL::Relocation<std::uintptr_t>(RE::VTABLE_BSResource__CompressedArchiveStream[0]).address(),
+    };
+    const auto vtable = *reinterpret_cast<const std::uintptr_t*>(stream.get());
+    const auto rdata = REL::Module::get().segment(REL::Segment::rdata);
+    return vtable >= rdata.address() && vtable < rdata.address() + rdata.size()
+        && std::ranges::find(archiveStreams, vtable) == archiveStreams.end();
 }
 
 }

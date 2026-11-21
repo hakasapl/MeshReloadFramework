@@ -12,7 +12,7 @@
 .EXAMPLE
     ./test/Invoke-MRFTests.ps1 -Keep -Name audit-start   # set up, start the game and leave it running
 .EXAMPLE
-    ./test/Invoke-MRFTests.ps1 -Coverage                 # check every README row has a case; no game
+    ./test/Invoke-MRFTests.ps1 -Coverage                 # check every README row and API entry has a case; no game
 #>
 param(
     # Cases to run, by name (wildcards allowed); all when empty.
@@ -25,7 +25,7 @@ param(
     [switch]$Keep,
     # Settings that override MRFTest.config.psd1, e.g. @{ Save = "MySave" }.
     [hashtable]$Config = @{},
-    # Only check the cases against the README's reload matrix (Get-MRFCoverage); needs no game.
+    # Only check the cases against the README's reload matrix and API tables (Get-MRFCoverage); needs no game.
     [switch]$Coverage
 )
 
@@ -36,11 +36,13 @@ $settings = Import-MRFConfig -Overrides $Config
 
 if ($Coverage) {
     $report = Get-MRFCoverage -Cases $MRFCases
-    Write-Host "$($report.Cases) cases for $($report.Rows) matrix rows"
+    Write-Host "$($report.Cases) cases for $($report.Rows) matrix rows and $($report.Api) exports, Papyrus functions, mod events and console commands"
     foreach ($row in $report.UncoveredRows) { Write-Host "   no case for: $row" -ForegroundColor Red }
+    foreach ($entry in $report.UncoveredApi) { Write-Host "   no case for: $entry" -ForegroundColor Red }
     foreach ($case in $report.UnknownRows) { Write-Host "   names no row: $case" -ForegroundColor Red }
-    if (-not ($report.UncoveredRows.Count + $report.UnknownRows.Count)) { Write-Host "   every row has a case" -ForegroundColor Green }
-    exit [int](($report.UncoveredRows.Count + $report.UnknownRows.Count) -gt 0)
+    $problems = $report.UncoveredRows.Count + $report.UncoveredApi.Count + $report.UnknownRows.Count
+    if (-not $problems) { Write-Host "   every row and every API entry has a case" -ForegroundColor Green }
+    exit [int]($problems -gt 0)
 }
 
 $selected = @($MRFCases | Where-Object {

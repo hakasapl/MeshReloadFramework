@@ -1,8 +1,10 @@
-# The in-game cases: at least one per row of the README's reload matrix, and one per model holder the engine sweep
-# found. Dot-sourced by Invoke-MRFTests.ps1 after MRFTest.psm1 is imported.
+# The in-game cases: at least one per row of the README's reload matrix, one per export, Papyrus function, mod event
+# and console command its tables list, and one per model holder the engine sweep found. Dot-sourced by
+# Invoke-MRFTests.ps1 after MRFTest.psm1 is imported.
 #
-# A case is a hashtable: Name, Row (the matrix row it backs), Scene (see $MRFScenes) and Test, a scriptblock that
-# takes the run's shared hashtable and returns New-MRFResult. Cases pick their subjects near the player, skip when there
+# A case is a hashtable: Name, Row (the matrix row or API entry it backs), Covers (optional: the other API entries it
+# exercises, such as the unwatch of a watch case), Scene (see $MRFScenes) and Test, a scriptblock that takes the run's
+# shared hashtable and returns New-MRFResult. Cases pick their subjects near the player, skip when there
 # is none, and put back what they change (served bytes, camera, time scale, equipment they added stays).
 
 # Vanilla Skyrim.esm forms the cases use.
@@ -104,6 +106,196 @@ function Test-MRFReference {
         -Reload @($Reload | ForEach-Object { $_.Replace("{id}", $subject.Id).Replace("{base}", $subject.Base).Replace("{path}", $subject.Path) })
     $result.Detail = "$($subject.Id) $($subject.Path): $($result.Detail)"
     return $result
+}
+
+function Get-MRFPapyrusResult {
+    <# Calls a function of the framework's script through the VM and waits for what it returned ($null on a timeout). #>
+    param([Parameter(Mandatory)][string]$Function, [string]$Argument = "")
+    Invoke-MRF -Command "papyrus $Function|$Argument" | Out-Null
+    return Wait-MRFProbe -Probe "papyrus $Function" -Until { param($text) $text -notmatch "pending" }
+}
+
+function Test-MRFPapyrus {
+    <#
+    .SYNOPSIS
+        Test-MRFReference through the framework's script: the reload is "papyrus <function>|<argument>", and the case
+        passes when the reference shows the swap and the function returned true.
+    #>
+    param([Parameter(Mandatory)][string]$Function, [Parameter(Mandatory)][string]$Argument, [string]$Filter, [switch]$Place)
+    if ((Get-MRFProbe "papyrus") -match "no script") { return New-MRFResult fail "MeshReloadFramework.pex did not load" }
+    $result = Test-MRFReference -Filter $Filter -Place:$Place -Reload @("papyrus $Function|$Argument")
+    if ($result.Status -ne "pass") { return $result }
+    $returned = Wait-MRFProbe -Probe "papyrus $Function" -Until { param($text) $text -notmatch "pending" }
+    if ($returned -notmatch "^$Function true$") { return New-MRFResult fail "MeshReloadFramework.$Function returned: $returned" }
+    $result.Detail += ", returned true"
+    return $result
+}
+
+function Test-MRFLine {
+    <# Whether a probe's output has the line, trimmed. #>
+    param([string]$Text, [Parameter(Mandatory)][string]$Line)
+    return @($Text -split "`n" | ForEach-Object { $_.Trim() }) -contains $Line
+}
+
+function Test-MRFDone {
+    <#
+    .SYNOPSIS
+        Swaps a path and reloads it, and passes when the done callback reports -Expect with the probe showing the swap
+        at that moment (done is not reported early), the mod event -Event was sent, and the same holds for the restore.
+    .PARAMETER Shows
+        Takes the probe's output and the output before the swap; true while it shows the replacement.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Probe,
+        [Parameter(Mandatory)][string[]]$Reload,
+        [Parameter(Mandatory)][string]$Expect,
+        [string]$Event = "",
+        [string]$Source = (Get-MRFReplacement),
+        [scriptblock]$Shows = { param($text, $before) $text -match "IceMesh" -or $text -match "(3rd|1st) [1-9]" },
+        [double]$TimeoutSeconds = 10
+    )
+    $before = Get-MRFProbe $Probe
+    if (& $Shows $before $before) { return New-MRFResult fail "the probe shows the replacement before the swap: $before" }
+    $steps = @()
+    foreach ($step in "swap", "restore") {
+        Invoke-MRF -Command "donereset" | Out-Null
+        if ($step -eq "swap") { Invoke-MRFServe -Path $Path -Source $Source -Reload $Reload | Out-Null }
+        else { Invoke-MRFRestore -Path $Path -Reload $Reload | Out-Null }
+        $done = Wait-MRFProbe -Probe "done" -Until { param($text) Test-MRFLine $text $Expect } -TimeoutSeconds $TimeoutSeconds
+        $steps += [pscustomobject]@{ Step = $step; Done = $done; Shown = (& $Shows (Get-MRFProbe $Probe) $before); Events = (Get-MRFProbe "modevents") }
+    }
+    foreach ($step in $steps) {
+        if (-not $step.Done) { return New-MRFResult fail "the $($step.Step) was not reported done: $(Get-MRFProbe 'done')" }
+        if ($step.Shown -ne ($step.Step -eq "swap")) { return New-MRFResult fail "the $($step.Step) was reported done before it showed" }
+        if ($Event -and -not (Test-MRFLine $step.Events $Event)) { return New-MRFResult fail "no mod event $Event for the $($step.Step): $($step.Events)" }
+    }
+    return New-MRFResult pass "$Expect reported done with the swap and the restore shown$(if ($Event) { ", $Event sent" })"
+}
+
+function Test-MRFWatch {
+    <#
+    .SYNOPSIS
+        Points a nearby static's base at the loose file the test mod had at startup (meshes\mrftest\watch.nif: the game
+        loads only loose files it had then), watches it with -Watch, and passes when changing the file reloads the
+        static, the done callback reports it, and after -Unwatch a change no longer reloads. -Scope says what else a
+        change reloads, checked on another reference of the base when one is near: everything that shows the mesh
+        ("mesh", "base") or only the static ("reference"). Without the file (the first run) it keeps a mesh for the next
+        start and skips. The watch, the file's bytes and the base's model end as they were. -Watch and -Unwatch are
+        command lines, sent one at a time, with {path} (the watched file's), {id} (the static's) and {base}; -Check takes
+        a step ("watch", "unwatch"), the commands' output and the framework log's line count before them, and says what
+        failed.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Watch,
+        [Parameter(Mandatory)][string[]]$Unwatch,
+        [ValidateSet("mesh", "reference", "base")][string]$Scope = "mesh",
+        [scriptblock]$Check = { param($step, $text, $logStart) $null }
+    )
+    # A path an earlier case served stays in the resource registry, which outranks the file the base loads. A base with
+    # a second reference near shows what else a change reloads.
+    $candidates = @(Find-MRFReference -Filter "STAT" -Exclude "marker|fx|water|\.bto$" -First 40 | Where-Object {
+            (Get-MRFProbe "served $($_.Path)") -match " no$"
+        })
+    $subject = $candidates | Group-Object Base | Where-Object Count -ge 2 | ForEach-Object { $_.Group[0] } | Select-Object -First 1
+    if (-not $subject) { $subject = $candidates | Select-Object -First 1 }
+    if (-not $subject) { return New-MRFResult skip "no static nearby whose mesh was not served" }
+    $other = $candidates | Where-Object { $_.Base -eq $subject.Base -and $_.Id -ne $subject.Id } | Select-Object -First 1
+    $folder = (Get-MRFConfig).CommandFolder
+    $path = "meshes\mrftest\watch.nif"
+    if ((Get-MRFProbe "loose $path") -notmatch "exists$") {
+        Invoke-MRF -Command "dump $($subject.Path)|$(Join-Path $folder 'watch-startup.nif')" | Out-Null
+        return New-MRFResult skip "the loose file it watches goes in the test mod before the game starts: run again"
+    }
+    $oldModel = $subject.Path.Substring(7)
+    $probe = "find $($subject.Id)|icemesh"
+    $shows = { param($text) $text -match "(3rd|1st) [1-9]" }
+    $run = {
+        param([string[]]$lines)
+        $text = foreach ($line in $lines) {
+            Invoke-MRF -Command $line.Replace("{path}", $path).Replace("{id}", $subject.Id).Replace("{base}", $subject.Base)
+            Start-Sleep -Milliseconds 300
+        }
+        $text -join "`n"
+    }
+    $original = Join-Path $folder "watch-original.nif"
+    $replacement = Join-Path $folder "watch-replacement.nif"
+    Invoke-MRF -Command @("dump $path|$original", "dump $(Get-MRFReplacement)|$replacement") | Out-Null
+    try {
+        Invoke-MRF -Command @("setmodel $($subject.Base)|mrftest\watch.nif", "base $($subject.Base)") | Out-Null
+        Start-Sleep -Seconds 1
+        $loaded = Get-MRFProbe "ref $($subject.Id)"
+        if ($loaded -match " 3D null") { return New-MRFResult fail "$($subject.Id) did not load ${path}: $loaded" }
+        if (& $shows (Get-MRFProbe $probe)) { return New-MRFResult fail "$path shows the replacement before the change" }
+        $logStart = Get-MRFLogCount
+        $failure = & $Check "watch" (& $run $Watch) $logStart
+        if ($failure) { return New-MRFResult fail $failure }
+
+        Invoke-MRF -Command @("donereset", "writeloose $path|$replacement") | Out-Null
+        if (-not (Wait-MRFProbe -Probe $probe -Until $shows -TimeoutSeconds 8)) { return New-MRFResult fail "the watched file changed, but $($subject.Id) did not reload" }
+        $reported = if ($Scope -eq "mesh") { "path $path" } elseif ($Scope -eq "reference") { "reference $($subject.Id)" } else { "base $($subject.Base)" }
+        if (-not (Wait-MRFProbe -Probe "done" -Until { param($text) Test-MRFLine $text $reported } -TimeoutSeconds 4)) { return New-MRFResult fail "the watcher's reload was not reported done as $reported" }
+        $scopeDetail = "no other reference of the base near"
+        if ($other) {
+            $otherShows = & $shows (Get-MRFProbe "find $($other.Id)|icemesh")
+            if ($Scope -eq "reference" -and $otherShows) { return New-MRFResult fail "$($other.Id), another reference of the base, reloaded too" }
+            if ($Scope -ne "reference" -and -not $otherShows) { return New-MRFResult fail "$($other.Id), another reference of the base, did not reload" }
+            $scopeDetail = if ($Scope -eq "reference") { "$($other.Id) of the same base kept its model" } else { "$($other.Id) of the same base reloaded too" }
+        }
+        Invoke-MRF -Command "writeloose $path|$original" | Out-Null
+        if (-not (Wait-MRFProbe -Probe $probe -Until { param($text) -not (& $shows $text) } -TimeoutSeconds 8)) { return New-MRFResult fail "the file changed back, but $($subject.Id) did not reload" }
+
+        $logStart = Get-MRFLogCount
+        $failure = & $Check "unwatch" (& $run $Unwatch) $logStart
+        if ($failure) { return New-MRFResult fail $failure }
+        Invoke-MRF -Command "writeloose $path|$replacement" | Out-Null
+        Start-Sleep -Seconds 3
+        if (& $shows (Get-MRFProbe $probe)) { return New-MRFResult fail "$($subject.Id) reloaded after the watch ended" }
+        return New-MRFResult pass "$($subject.Id) showing $path reloaded on each change while watched, not after; $scopeDetail"
+    } finally {
+        Invoke-MRF -Command @("unwatch $path", "unwatchref $($subject.Id)", "unwatchbase $($subject.Base)", "writeloose $path|$original", "setmodel $($subject.Base)|$oldModel", "base $($subject.Base)") | Out-Null
+        Wait-MRFProbe -Probe $probe -Until { param($text) -not (& $shows $text) } | Out-Null
+    }
+}
+
+function Test-MRFConsoleWatch {
+    <# Test-MRFWatch through the console: the console printed that it watches, and that it no longer does. #>
+    param([Parameter(Mandatory)][string[]]$Watch, [Parameter(Mandatory)][string[]]$Unwatch, [string]$Scope = "mesh", [string]$Stopped = "^mrf: no longer watching")
+    Invoke-MRFConsole {
+        Test-MRFWatch -Watch $Watch -Unwatch $Unwatch -Scope $Scope -Check {
+            param($step, $text, $logStart)
+            Start-Sleep -Milliseconds 300
+            $printed = Get-MRFConsoleLines -After $logStart
+            $expected = if ($step -eq "watch") { "^mrf: watching " } else { $Stopped }
+            if (-not ($printed -match $expected)) { "the console did not print '$expected': $($printed -join '; ')" }
+        }
+    }
+}
+
+function Test-MRFPapyrusWatch {
+    <# Test-MRFWatch through the framework's script: each MRF_ function called returned true. #>
+    param([Parameter(Mandatory)][string]$Watch, [Parameter(Mandatory)][string]$Unwatch, [string]$Scope = "mesh")
+    Test-MRFWatch -Watch "papyrus $Watch" -Unwatch "papyrus $Unwatch" -Scope $Scope -Check {
+        param($step, $text)
+        foreach ($function in @([regex]::Matches($text, "MeshReloadFramework\.(MRF_\w+)\(") | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)) {
+            $returned = Wait-MRFProbe -Probe "papyrus $function" -Until { param($t) $t -notmatch "pending" }
+            if ($returned -notmatch "^$function true$") { return "$function returned: $returned" }
+        }
+    }
+}
+
+function Get-MRFConsoleLines {
+    <# What the mrf console command printed since the log line count -After, from the framework's log. #>
+    param([int]$After)
+    return @(Get-MRFLogLines -After $After | Where-Object { $_ -match "Console: mrf: " } | ForEach-Object { $_ -replace '^.*Console: ', '' })
+}
+
+function Invoke-MRFConsole {
+    <# Opens the console, runs the block, and closes the console again. #>
+    param([Parameter(Mandatory)][scriptblock]$Body)
+    Invoke-MRF -Command "menu open|Console" | Out-Null
+    Start-Sleep -Milliseconds 800
+    try { return & $Body } finally { Invoke-MRF -Command "menu close|Console" | Out-Null }
 }
 
 function Get-MRFSpareFormPath {
@@ -417,6 +609,10 @@ $MRFCases = @(
             Test-MRFReference -Filter "CONT" -TimeoutSeconds 10
         }
     }
+    @{ Name = "export-mesh"; Row = "MRF_ReloadMesh"; Scene = "Town"; Test = {
+            Test-MRFReference -Filter "STAT" -Reload @("mesh {path}")
+        }
+    }
     @{ Name = "export-reference"; Row = "MRF_ReloadReference"; Scene = "Town"; Test = {
             Test-MRFReference -Filter "MISC" -Place -Reload @("ref {id}")
         }
@@ -433,6 +629,276 @@ $MRFCases = @(
                 return New-MRFResult pass "$($Matches[0]), lists $($subject.Path)"
             }
             New-MRFResult fail "does not list $($subject.Path): $text"
+        }
+    }
+    @{ Name = "papyrus-mesh"; Row = "MeshReloadFramework.MRF_ReloadMesh"; Scene = "Town"; Test = {
+            Test-MRFPapyrus -Function "MRF_ReloadMesh" -Argument "{path}" -Filter "STAT"
+        }
+    }
+    @{ Name = "papyrus-reference"; Row = "MeshReloadFramework.MRF_ReloadReference"; Scene = "Town"; Test = {
+            Test-MRFPapyrus -Function "MRF_ReloadReference" -Argument "{id}" -Filter "MISC" -Place
+        }
+    }
+    @{ Name = "papyrus-base"; Row = "MeshReloadFramework.MRF_ReloadBase"; Scene = "Town"; Test = {
+            Test-MRFPapyrus -Function "MRF_ReloadBase" -Argument "{base}" -Filter "FURN"
+        }
+    }
+    @{ Name = "papyrus-nothing-queued"; Row = "MeshReloadFramework.MRF_ReloadMesh"; Scene = "Town"; Test = {
+            # None and an empty path queue nothing, and say so.
+            $failed = @()
+            foreach ($call in @(@("MRF_ReloadMesh", ""), @("MRF_ReloadReference", "0"), @("MRF_ReloadBase", "0"))) {
+                $returned = Get-MRFPapyrusResult -Function $call[0] -Argument $call[1]
+                if ($returned -notmatch "^$($call[0]) false$") { $failed += "$($call[0]): $returned" }
+            }
+            if ($failed.Count) { return New-MRFResult fail ($failed -join "; ") }
+            New-MRFResult pass "MRF_ReloadMesh(`"`"), MRF_ReloadReference(None) and MRF_ReloadBase(None) returned false"
+        }
+    }
+    @{ Name = "papyrus-loaded-models"; Row = "MeshReloadFramework.MRF_GetLoadedModels"; Scene = "Town"; Test = {
+            $subject = Find-MRFReference -Filter "STAT" -Exclude "marker"
+            if (-not $subject) { return New-MRFResult skip "no static nearby" }
+            # Spelled otherwise than the reported paths, which the filter has to match anyway.
+            $filter = $subject.Path.Substring(7).ToUpperInvariant().Replace("\", "/")
+            $models = Get-MRFPapyrusResult -Function "MRF_GetLoadedModels" -Argument $filter
+            $lines = @($models -split "`n" | Select-Object -Skip 1 | ForEach-Object { $_.Trim() } | Where-Object { $_ -notmatch "^total " })
+            if ($lines -notcontains $subject.Path) { return New-MRFResult fail "MRF_GetLoadedModels($filter) does not list $($subject.Path): $models" }
+            if (@($lines | Select-Object -Unique).Count -ne $lines.Count) { return New-MRFResult fail "MRF_GetLoadedModels lists a path twice: $models" }
+            $all = Get-MRFPapyrusResult -Function "MRF_GetLoadedModels"
+            if ($all -notmatch "total (\d+)" -or [int]$Matches[1] -lt $lines.Count) { return New-MRFResult fail "MRF_GetLoadedModels() lists fewer: $all" }
+            New-MRFResult pass "lists $($subject.Path) for $filter, $($Matches[0]) in all"
+        }
+    }
+    @{ Name = "papyrus-loaded-forms"; Row = "MeshReloadFramework.MRF_GetLoadedModelForms"; Scene = "Town"; Test = {
+            $subject = Find-MRFReference -Filter "STAT" -Exclude "marker"
+            if (-not $subject) { return New-MRFResult skip "no static nearby" }
+            # Without the leading meshes\, as MRF_ReloadMesh takes it.
+            $forms = Get-MRFPapyrusResult -Function "MRF_GetLoadedModelForms" -Argument $subject.Path.Substring(7)
+            if ($forms -notmatch "(?m)^\s+$($subject.Base)$") { return New-MRFResult fail "MRF_GetLoadedModelForms($($subject.Path)) lacks $($subject.Base): $forms" }
+            $none = Get-MRFPapyrusResult -Function "MRF_GetLoadedModelForms" -Argument "mrftest\nothing.nif"
+            if ($none -notmatch "total 0") { return New-MRFResult fail "a path nothing shows returned forms: $none" }
+            New-MRFResult pass "$($subject.Path) is owned by $($subject.Base)"
+        }
+    }
+    @{ Name = "done-mesh"; Row = "MRF_RegisterReloadDoneCallback"; Covers = @("MRF_MeshReloaded"); Scene = "Town"; Test = {
+            $subject = Get-MRFSubject -Filter "STAT"
+            if (-not $subject) { return New-MRFResult skip "no static nearby" }
+            Test-MRFDone -Path $subject.Path -Probe "find $($subject.Id)|icemesh" -Reload "mesh $($subject.Path)" `
+                -Expect "path $($subject.Path)" -Event "MRF_MeshReloaded|$($subject.Path)|00000000"
+        }
+    }
+    @{ Name = "done-reference"; Row = "MRF_ReferenceReloaded"; Scene = "Town"; Test = {
+            $subject = Get-MRFSubject -Filter "MISC" -Place
+            if (-not $subject) { return New-MRFResult skip "no clutter nearby" }
+            Test-MRFDone -Path $subject.Path -Probe "find $($subject.Id)|icemesh" -Reload "ref $($subject.Id)" `
+                -Expect "reference $($subject.Id)" -Event "MRF_ReferenceReloaded||$($subject.Id)"
+        }
+    }
+    @{ Name = "done-base"; Row = "MRF_BaseReloaded"; Scene = "Town"; Test = {
+            $subject = Get-MRFSubject -Filter "FURN"
+            if (-not $subject) { return New-MRFResult skip "no furniture nearby" }
+            Test-MRFDone -Path $subject.Path -Probe "find $($subject.Id)|icemesh" -Reload "base $($subject.Base)" `
+                -Expect "base $($subject.Base)" -Event "MRF_BaseReloaded||$($subject.Base)"
+        }
+    }
+    @{ Name = "done-head-part"; Row = "MRF_MeshReloaded"; Scene = "Town"; Test = {
+            # A head part is requested again a few frames later, once the old head let go of it: done waits for that.
+            $hair = Get-MRFProbeLines "headparts 00000014" | ForEach-Object { if ($_ -match "type 3 (\S.+\.nif)$") { ConvertTo-MRFMeshPath $Matches[1] } } | Select-Object -First 1
+            if (-not $hair) { return New-MRFResult skip "the player has no hair part" }
+            $source = Get-MRFSpareFormPath -Type "HDPT" -Filter "hair" -Not $hair
+            Test-MRFDone -Path $hair -Probe "face 00000014" -Reload "mesh $hair" -Source $source -Expect "path $hair" `
+                -Event "MRF_MeshReloaded|$hair|00000000" -Shows { param($text, $before) (ConvertTo-MRFContent $text) -ne (ConvertTo-MRFContent $before) }
+        }
+    }
+    @{ Name = "done-unregister"; Row = "MRF_UnregisterReloadDoneCallback"; Covers = @("MRF_RegisterReloadDoneCallback"); Scene = "Town"; Test = {
+            # Unregistered, the callback hears nothing; registered again, it does. A second call of either changes
+            # nothing and says so.
+            $subject = Get-MRFSubject -Filter "STAT"
+            if (-not $subject) { return New-MRFResult skip "no static nearby" }
+            $line = "path $($subject.Path)"
+            $event = [regex]::Escape("MRF_MeshReloaded|$($subject.Path)|")
+            try {
+                $stopped = Invoke-MRF -Command @("donestop", "donestop")
+                if ($stopped -notmatch "= true[\s\S]*= false") { return New-MRFResult fail "unregistering twice did not return true, then false: $stopped" }
+                Invoke-MRF -Command @("donereset", "mesh $($subject.Path)") | Out-Null
+                # The mod events come from the framework's own callback: they show the request was reported.
+                if (-not (Wait-MRFProbe -Probe "modevents" -Until { param($text) $text -match $event })) { return New-MRFResult fail "the reload was not reported at all" }
+                if (Test-MRFLine (Get-MRFProbe "done") $line) { return New-MRFResult fail "the unregistered callback was called" }
+                $started = Invoke-MRF -Command @("donestart", "donestart")
+                if ($started -notmatch "= true[\s\S]*= false") { return New-MRFResult fail "registering twice did not return true, then false: $started" }
+                Invoke-MRF -Command @("donereset", "mesh $($subject.Path)") | Out-Null
+                if (-not (Wait-MRFProbe -Probe "done" -Until { param($text) Test-MRFLine $text $line })) { return New-MRFResult fail "registered again, the callback was not called" }
+                New-MRFResult pass "unregistered, the callback missed $($subject.Path); registered again, it got it"
+            } finally {
+                Invoke-MRF -Command "donestart" | Out-Null
+            }
+        }
+    }
+    @{ Name = "watch-mesh"; Row = "MRF_WatchMesh"; Covers = @("MRF_UnwatchMesh"); Scene = "Town"; Test = {
+            Test-MRFWatch -Watch "watch {path}" -Unwatch "unwatch {path}" -Scope "mesh" -Check {
+                param($step, $text)
+                if ($text -notmatch "= true") { "$step returned: $text" }
+            }
+        }
+    }
+    @{ Name = "watch-reference"; Row = "MRF_WatchReference"; Covers = @("MRF_UnwatchReference"); Scene = "Town"; Test = {
+            Test-MRFWatch -Watch "watchref {id}" -Unwatch "unwatchref {id}" -Scope "reference" -Check {
+                param($step, $text)
+                if ($text -notmatch "= true") { "$step returned: $text" }
+            }
+        }
+    }
+    @{ Name = "watch-base"; Row = "MRF_WatchBase"; Covers = @("MRF_UnwatchBase"); Scene = "Town"; Test = {
+            Test-MRFWatch -Watch "watchbase {base}" -Unwatch "unwatchbase {base}" -Scope "base" -Check {
+                param($step, $text)
+                if ($text -notmatch "= true") { "$step returned: $text" }
+            }
+        }
+    }
+    @{ Name = "watch-archive"; Row = "MRF_WatchMesh"; Covers = @("MRF_UnwatchMesh", "MRF_WatchReference", "MRF_UnwatchReference"); Scene = "Town"; Test = {
+            # A mesh only an archive has is not watched, nor one a loose file written since the game started covers: the
+            # archive's file outranks it. Nor is a reference whose meshes are all in archives.
+            $subject = Find-MRFReference -Filter "STAT" -Exclude "marker|fx|water|\.bto$" -First 40 | Where-Object {
+                (Get-MRFProbe "served $($_.Path)") -match " no$" -and (Get-MRFProbe "loose $($_.Path)") -match " none$"
+            } | Select-Object -First 1
+            if (-not $subject) { return New-MRFResult skip "no static nearby whose mesh was not served and has no loose file" }
+            $path = $subject.Path
+            $copy = Join-Path (Get-MRFConfig).CommandFolder "watch-original.nif"
+            try {
+                $archiveOnly = Invoke-MRF -Command @("watch $path", "unwatch $path")
+                $references = Invoke-MRF -Command @("watchref $($subject.Id)", "unwatchref $($subject.Id)")
+                $covered = Invoke-MRF -Command @("dump $path|$copy", "writeloose $path|$copy", "watch $path", "unwatch $path")
+            } finally {
+                Invoke-MRF -Command "removeloose $path" | Out-Null
+            }
+            foreach ($text in $archiveOnly, $references, $covered) {
+                if ($text -notmatch "MRF_Watch\w+\(.+\) = false" -or $text -notmatch "MRF_Unwatch\w+\(.+\) = false") { return New-MRFResult fail $text }
+            }
+            New-MRFResult pass "$path is in an archive: not watched, with or without a loose file written since, nor $($subject.Id)"
+        }
+    }
+    @{ Name = "watch-papyrus-mesh"; Row = "MeshReloadFramework.MRF_WatchMesh"; Covers = @("MeshReloadFramework.MRF_UnwatchMesh"); Scene = "Town"; Test = {
+            Test-MRFPapyrusWatch -Watch "MRF_WatchMesh|{path}" -Unwatch "MRF_UnwatchMesh|{path}" -Scope "mesh"
+        }
+    }
+    @{ Name = "watch-papyrus-reference"; Row = "MeshReloadFramework.MRF_WatchReference"; Covers = @("MeshReloadFramework.MRF_UnwatchReference"); Scene = "Town"; Test = {
+            Test-MRFPapyrusWatch -Watch "MRF_WatchReference|{id}" -Unwatch "MRF_UnwatchReference|{id}" -Scope "reference"
+        }
+    }
+    @{ Name = "watch-papyrus-base"; Row = "MeshReloadFramework.MRF_WatchBase"; Covers = @("MeshReloadFramework.MRF_UnwatchBase"); Scene = "Town"; Test = {
+            Test-MRFPapyrusWatch -Watch "MRF_WatchBase|{base}" -Unwatch "MRF_UnwatchBase|{base}" -Scope "base"
+        }
+    }
+    @{ Name = "console-reload-mesh"; Row = "mrf reload <target>"; Scene = "Town"; Test = {
+            Invoke-MRFConsole {
+                $logStart = Get-MRFLogCount
+                $result = Test-MRFReference -Filter "STAT" -Reload @("consoletype mrf reload {path}")
+                $printed = Get-MRFConsoleLines -After $logStart
+                if ($result.Status -eq "pass" -and -not ($printed -match "^mrf: reloaded meshes\\")) {
+                    return New-MRFResult fail "the console did not print that it reloaded: $($printed -join '; ')"
+                }
+                $result
+            }
+        }
+    }
+    @{ Name = "console-reload-reference"; Row = "mrf reload <target>"; Scene = "Town"; Test = {
+            $subject = Get-MRFSubject -Filter "MISC" -Place
+            if (-not $subject) { return New-MRFResult skip "no clutter nearby" }
+            Invoke-MRFConsole {
+                $logStart = Get-MRFLogCount
+                $result = Test-MRFSwap -Path $subject.Path -Probe "find $($subject.Id)|icemesh" -Reload @("consoletype mrf reload $($subject.Id)")
+                $printed = Get-MRFConsoleLines -After $logStart
+                if ($result.Status -eq "pass" -and -not ($printed -contains "mrf: reloaded the reference $($subject.Id)")) {
+                    return New-MRFResult fail "the console did not print that it reloaded $($subject.Id): $($printed -join '; ')"
+                }
+                $result.Detail = "$($subject.Id) $($result.Detail)"
+                $result
+            }
+        }
+    }
+    @{ Name = "console-reload-base"; Row = "mrf reload <target>"; Scene = "Town"; Test = {
+            $subject = Get-MRFSubject -Filter "FURN"
+            if (-not $subject) { return New-MRFResult skip "no furniture nearby" }
+            Invoke-MRFConsole {
+                $logStart = Get-MRFLogCount
+                $result = Test-MRFSwap -Path $subject.Path -Probe "find $($subject.Id)|icemesh" -Reload @("consoletype mrf reload $($subject.Base)")
+                $printed = Get-MRFConsoleLines -After $logStart
+                if ($result.Status -eq "pass" -and -not ($printed -contains "mrf: reloaded the base $($subject.Base)")) {
+                    return New-MRFResult fail "the console did not print that it reloaded $($subject.Base): $($printed -join '; ')"
+                }
+                $result.Detail = "$($subject.Id) base $($subject.Base): $($result.Detail)"
+                $result
+            }
+        }
+    }
+    @{ Name = "console-reload-selected"; Row = "mrf reload"; Scene = "Town"; Test = {
+            $subject = Get-MRFSubject -Filter "MISC" -Place
+            if (-not $subject) { return New-MRFResult skip "no clutter nearby" }
+            Invoke-MRFConsole {
+                Invoke-MRF -Command "console prid $($subject.Id)" | Out-Null
+                $logStart = Get-MRFLogCount
+                $result = Test-MRFSwap -Path $subject.Path -Probe "find $($subject.Id)|icemesh" -Reload @("consoletype mrf reload")
+                $printed = Get-MRFConsoleLines -After $logStart
+                if ($result.Status -eq "pass" -and -not ($printed -contains "mrf: reloaded the reference $($subject.Id)")) {
+                    return New-MRFResult fail "the console did not print that it reloaded $($subject.Id): $($printed -join '; ')"
+                }
+                $result.Detail = "$($subject.Id) $($result.Detail)"
+                $result
+            }
+        }
+    }
+    @{ Name = "console-watch-mesh"; Row = "mrf watch <target>"; Covers = @("mrf unwatch <target>"); Scene = "Town"; Test = {
+            Test-MRFConsoleWatch -Watch "consoletype mrf watch {path}" -Unwatch "consoletype mrf unwatch {path}" -Scope "mesh"
+        }
+    }
+    @{ Name = "console-watch-reference"; Row = "mrf watch <target>"; Covers = @("mrf unwatch <target>"); Scene = "Town"; Test = {
+            Test-MRFConsoleWatch -Watch "consoletype mrf watch {id}" -Unwatch "consoletype mrf unwatch {id}" -Scope "reference"
+        }
+    }
+    @{ Name = "console-watch-base"; Row = "mrf unwatch <target>"; Covers = @("mrf watch <target>"); Scene = "Town"; Test = {
+            Test-MRFConsoleWatch -Watch "consoletype mrf watch {base}" -Unwatch "consoletype mrf unwatch {base}" -Scope "base"
+        }
+    }
+    @{ Name = "console-watch-selected"; Row = "mrf watch"; Covers = @("mrf unwatch"); Scene = "Town"; Test = {
+            Test-MRFConsoleWatch -Watch @("console prid {id}", "consoletype mrf watch") -Unwatch @("console prid {id}", "consoletype mrf unwatch") -Scope "reference"
+        }
+    }
+    @{ Name = "console-unwatch-selected"; Row = "mrf unwatch"; Scene = "Town"; Test = {
+            # Watched by its form ID, unwatched as the selected reference: the same watch.
+            Test-MRFConsoleWatch -Watch "consoletype mrf watch {id}" -Unwatch @("console prid {id}", "consoletype mrf unwatch") -Scope "reference"
+        }
+    }
+    @{ Name = "console-unwatchall"; Row = "mrf unwatchall"; Covers = @("mrf watch <target>"); Scene = "Town"; Test = {
+            Test-MRFConsoleWatch -Watch @("consoletype mrf watch {path}", "consoletype mrf watch {id}") -Unwatch "consoletype mrf unwatchall" -Scope "mesh" -Stopped "^mrf: no longer watching anything \([1-9]"
+        }
+    }
+    @{ Name = "console-watch-unsupported"; Row = "mrf watch <target>"; Scene = "Town"; Test = {
+            # A mesh that is not a loose file the game reads: the console says it is unsupported.
+            $subject = Find-MRFReference -Filter "STAT" -Exclude "marker|fx|water|\.bto$" -First 40 | Where-Object {
+                (Get-MRFProbe "loose $($_.Path)") -match " none$"
+            } | Select-Object -First 1
+            if (-not $subject) { return New-MRFResult skip "no static nearby without a loose file" }
+            Invoke-MRFConsole {
+                $logStart = Get-MRFLogCount
+                Invoke-MRF -Command @("consoletype mrf watch $($subject.Path)", "consoletype mrf watch $($subject.Id)") | Out-Null
+                Start-Sleep -Milliseconds 500
+                $printed = @(Get-MRFConsoleLines -After $logStart)
+                $unsupported = @($printed | Where-Object { $_ -match "^mrf: watching .+ is unsupported" })
+                if ($unsupported.Count -ne 2) { return New-MRFResult fail "expected two unsupported messages: $($printed -join '; ')" }
+                New-MRFResult pass ($unsupported -join "; ")
+            }
+        }
+    }
+    @{ Name = "console-passes-on"; Row = "mrf"; Scene = "Town"; Test = {
+            # A line that is not mrf goes on to the game's own command.
+            Invoke-MRFConsole {
+                Invoke-MRF -Command "console set gamehour to 13" | Out-Null
+                Invoke-MRF -Command "consoletype set gamehour to 15" | Out-Null
+                Start-Sleep -Seconds 1
+                $hour = Get-MRFProbe "gamehour"
+                Invoke-MRF -Command "console set gamehour to 12" | Out-Null
+                if ($hour -ne "gamehour 15.00") { return New-MRFResult fail "the game hour did not change through the console: $hour" }
+                New-MRFResult pass "set gamehour went on to the game: $hour"
+            }
         }
     }
     @{ Name = "still-loading"; Row = "An object the model loader is still loading"; Scene = "Town"; Test = {

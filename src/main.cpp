@@ -1,8 +1,11 @@
 #include "PCH.h"
 
+#include "Console.h"
 #include "Frame.h"
 #include "MeshReloadFramework.h"
+#include "Papyrus.h"
 #include "Reload.h"
+#include "Watch.h"
 
 #include <spdlog/sinks/basic_file_sink.h>
 
@@ -31,6 +34,7 @@ void onMessage(SKSE::MessagingInterface::Message* message) // NOLINT(misc-const-
     }
     if (message->type == SKSE::MessagingInterface::kDataLoaded) {
         MRF::Reload::registerEvents();
+        MRF::Console::install();
     } else if (message->type == SKSE::MessagingInterface::kPreLoadGame
                || message->type == SKSE::MessagingInterface::kNewGame) {
         MRF::Reload::forgetStale();
@@ -66,6 +70,48 @@ __declspec(dllexport) void MRF_ForEachLoadedModel(void (*callback)(const MRF_Loa
         MRF::Reload::forEachLoadedModel(callback, context);
     }
 }
+
+__declspec(dllexport) auto MRF_RegisterReloadDoneCallback(MRF_ReloadDoneCallback callback,
+                                                          void* context) -> bool
+{
+    return MRF::Reload::addDoneCallback(callback, context);
+}
+
+__declspec(dllexport) auto MRF_UnregisterReloadDoneCallback(MRF_ReloadDoneCallback callback,
+                                                            void* context) -> bool
+{
+    return MRF::Reload::removeDoneCallback(callback, context);
+}
+
+__declspec(dllexport) auto MRF_WatchMesh(const char* path) -> bool
+{
+    return (path != nullptr) && MRF::Watch::watchMesh(path) != 0U;
+}
+
+__declspec(dllexport) auto MRF_UnwatchMesh(const char* path) -> bool
+{
+    return (path != nullptr) && MRF::Watch::unwatch({.path = path});
+}
+
+__declspec(dllexport) auto MRF_WatchReference(std::uint32_t refFormID) -> bool
+{
+    return MRF::Watch::watchReference(refFormID) != 0U;
+}
+
+__declspec(dllexport) auto MRF_UnwatchReference(std::uint32_t refFormID) -> bool
+{
+    return MRF::Watch::unwatch({.kind = MRF::Watch::Target::Kind::REFERENCE, .formID = refFormID});
+}
+
+__declspec(dllexport) auto MRF_WatchBase(std::uint32_t baseFormID) -> bool
+{
+    return MRF::Watch::watchBase(baseFormID) != 0U;
+}
+
+__declspec(dllexport) auto MRF_UnwatchBase(std::uint32_t baseFormID) -> bool
+{
+    return MRF::Watch::unwatch({.kind = MRF::Watch::Target::Kind::BASE, .formID = baseFormID});
+}
 }
 // NOLINTEND(readability-identifier-naming)
 
@@ -88,5 +134,9 @@ SKSEPluginInfo(.Version = REL::Version {0,
     if (const auto* const messaging = SKSE::GetMessagingInterface()) {
         messaging->RegisterListener(onMessage);
     }
+    if (const auto* const papyrus = SKSE::GetPapyrusInterface()) {
+        papyrus->Register(MRF::Papyrus::registerFunctions);
+    }
+    MRF::Papyrus::sendDoneEvents();
     return true;
 }

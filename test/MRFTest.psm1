@@ -238,8 +238,10 @@ function Close-MRFModOrganizer {
 function Install-MRFTest {
     <#
     .SYNOPSIS
-        Backs up the profile and the framework mod's plugin folder, deploys the built framework and test plugin and
-        enables both. Returns the backup folder for Restore-MRFTest.
+        Backs up the profile and the framework mod's plugin folder, deploys the built framework and test plugin, with
+        the framework's Papyrus script in the test mod, and enables both. The test mod also gets the loose mesh the watch
+        cases watch, from the copy an earlier run kept: the game loads only loose files it had at startup. Returns the
+        backup folder for Restore-MRFTest.
     #>
     $config = Get-MRFConfig
     foreach ($required in "ModOrganizer", "Instance", "Save") {
@@ -250,6 +252,8 @@ function Install-MRFTest {
     foreach ($file in $plugin, $framework) {
         if (-not (Test-Path $file)) { throw "$file is missing: configure with -DMRF_BUILD_TESTS=ON and build" }
     }
+    $papyrusScript = Join-Path $PSScriptRoot "..\papyrus\Scripts\MeshReloadFramework.pex"
+    if (-not (Test-Path $papyrusScript)) { throw "$papyrusScript is missing: run buildPapyrus.ps1" }
     Close-MRFModOrganizer
 
     $profileFolder = Join-Path $config.Instance "profiles\$($config.Profile)"
@@ -268,7 +272,20 @@ function Install-MRFTest {
     $testMod = Join-Path $config.Instance "mods\$($config.TestMod)"
     New-Item -ItemType Directory -Force -Path (Join-Path $testMod "SKSE\Plugins") | Out-Null
     Copy-Item $plugin (Join-Path $testMod "SKSE\Plugins") -Force
+    # The framework's script goes with the test mod, which outranks the framework mod and is removed afterwards.
+    New-Item -ItemType Directory -Force -Path (Join-Path $testMod "Scripts") | Out-Null
+    Copy-Item $papyrusScript (Join-Path $testMod "Scripts") -Force
+    $watched = Join-Path $config.CommandFolder "watch-startup.nif"
+    if (Test-Path $watched) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $testMod "meshes\mrftest") | Out-Null
+        Copy-Item $watched (Join-Path $testMod "meshes\mrftest\watch.nif") -Force
+    }
     if (-not (Test-Path (Join-Path $testMod "meta.ini"))) { Set-Content (Join-Path $testMod "meta.ini") "[General]" }
+
+    # The folders the overwrite has: those a case's loose file leaves empty there go at the restore.
+    $overwrite = Join-Path $config.Instance "overwrite"
+    @(Get-ChildItem $overwrite -Recurse -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) |
+        Set-Content (Join-Path $backup "overwrite-folders.txt")
 
     # modlist.txt lists the highest priority first, after a comment line.
     $modlist = Join-Path $profileFolder "modlist.txt"
@@ -294,6 +311,14 @@ function Restore-MRFTest {
     if ($saved.Count) { $saved | Copy-Item -Destination $frameworkPlugins -Force }
     $testMod = Join-Path $config.Instance "mods\$($config.TestMod)"
     if (Test-Path $testMod) { Remove-Item -LiteralPath $testMod -Recurse -Force }
+    $folders = Join-Path $Backup "overwrite-folders.txt"
+    if (Test-Path $folders) {
+        $before = @(Get-Content $folders)
+        Get-ChildItem (Join-Path $config.Instance "overwrite") -Recurse -Directory -ErrorAction SilentlyContinue |
+            Sort-Object { $_.FullName.Length } -Descending |
+            Where-Object { $before -notcontains $_.FullName -and -not (Get-ChildItem $_.FullName -Force) } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+    }
 }
 
 function Start-MRFGame {
@@ -384,8 +409,11 @@ function Get-MRFCoverage {
     <#
     .SYNOPSIS
         Checks the cases against README.md: every row of the reload matrix needs a case whose Row it starts with, and
-        every case's Row has to start a matrix row, name an export, be "(audit)" or be "Not in the table: <item>" for an
-        item the notes under the matrix name. Needs no game.
+        every export, Papyrus function, mod event and console command the README's tables list (the first cell of a row
+        under Exports, Papyrus and Console) needs a case whose Row or Covers names it. Every case's Row, and each name in
+        its Covers, has to start a matrix row, name an export, a function of the Papyrus script, a mod event or a form of
+        the console command, be "(audit)" or be "Not in the table: <item>" for an item the notes under the matrix name.
+        Needs no game.
     #>
     param(
         [Parameter(Mandatory)][object[]]$Cases,
@@ -394,7 +422,9 @@ function Get-MRFCoverage {
     $text = Get-Content $Readme -Raw -Encoding UTF8
     # Matrix rows: a status cell that is a status mark, not text.
     $rows = @([regex]::Matches($text, '(?m)^\| (.+?) \| ([^\x00-\x7F]+) \|') | ForEach-Object { $_.Groups[1].Value })
-    $exports = @([regex]::Matches($text, 'MRF_\w+') | ForEach-Object { $_.Value } | Select-Object -Unique)
+    # MRF_ReloadMesh, MeshReloadFramework.MRF_ReloadMesh (case-sensitive: not MeshReloadFramework.dll), and the console
+    # command's forms in backticks: `mrf`, `mrf base`, `mrf <path> watch`.
+    $exports = @([regex]::Matches($text, 'MRF_\w+|MeshReloadFramework\.[A-Z]\w+|(?<=`)mrf(?: [^`]+)?(?=`)') | ForEach-Object { $_.Value } | Select-Object -Unique)
     # The notes between the matrix and the next section.
     $notInTable = if ($text -match '(?s)\r?\n\r?\n(Not in the table.+?)\r?\n## ') { $Matches[1] } else { "" }
     $startsRow = { param($row) @($rows | Where-Object { $_.StartsWith($row, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0 }
@@ -402,12 +432,33 @@ function Get-MRFCoverage {
             $matrixRow = $_
             -not @($Cases | Where-Object { $matrixRow.StartsWith($_.Row, [StringComparison]::OrdinalIgnoreCase) }).Count
         })
-    $unknown = @($Cases | Where-Object {
-            $row = $_.Row
-            $item = if ($row -like "Not in the table: *") { $row.Substring(18) } else { $null }
-            -not ($row -eq "(audit)" -or $row -in $exports -or ($item -and $notInTable.IndexOf($item, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or (& $startsRow $row))
-        } | ForEach-Object { "$($_.Name): $($_.Row)" })
-    return [pscustomobject]@{ Rows = $rows.Count; Cases = $Cases.Count; UncoveredRows = $uncovered; UnknownRows = $unknown }
+    $isKnown = {
+        param($row)
+        $item = if ($row -like "Not in the table: *") { $row.Substring(18) } else { $null }
+        $row -eq "(audit)" -or $row -in $exports -or ($item -and $notInTable.IndexOf($item, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or (& $startsRow $row)
+    }
+    $covers = { param($case) if ($case.ContainsKey("Covers")) { @($case.Covers) } else { @() } }
+    $unknown = @(foreach ($case in $Cases) {
+            foreach ($row in @($case.Row) + (& $covers $case)) {
+                if (-not (& $isKnown $row)) { "$($case.Name): $row" }
+            }
+        })
+
+    # The API: the first cell of each table row between Exports and the reload matrix's section.
+    $apiText = if ($text -match '(?s)\n## Exports(.+?)\n## What is reloaded') { $Matches[1] } else { "" }
+    $api = @([regex]::Matches($apiText, '(?m)^\| ([^|]+?) \|') | ForEach-Object {
+            $cell = $_.Groups[1].Value
+            if ($cell -match 'MeshReloadFramework\.(MRF_\w+)\(') { "MeshReloadFramework.$($Matches[1])" }
+            elseif ($cell -match '(MRF_\w+)\(') { $Matches[1] }
+            elseif ($cell -match '^`(MRF_\w+)`$') { $Matches[1] }
+            elseif ($cell -match '^`(mrf[^`]*)`$') { $Matches[1] }
+        } | Select-Object -Unique)
+    $named = @($Cases | ForEach-Object { $_.Row; & $covers $_ })
+    $uncoveredApi = @($api | Where-Object { $_ -notin $named })
+    return [pscustomobject]@{
+        Rows = $rows.Count; Cases = $Cases.Count; UncoveredRows = $uncovered; UnknownRows = $unknown
+        Api = $api.Count; UncoveredApi = $uncoveredApi
+    }
 }
 
 function Test-MRFSwap {

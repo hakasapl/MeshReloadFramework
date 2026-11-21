@@ -22,4 +22,9 @@ namespace MRF::Paths {
 
 /// @brief Whether the data holds a file at the path, resolved without opening it.
 [[nodiscard]] auto exists(const std::string& path) -> bool;
+
+/// @brief Whether the game reads the path from a loose file, resolved without opening it. Not when an archive has the
+/// file and the loose one came after the game registered the archives' files (they outrank a loose file that was not
+/// there then), nor when a plugin registered a stream of its own for the path.
+[[nodiscard]] auto readsLooseFile(const std::string& path) -> bool;
 }

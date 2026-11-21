@@ -1,23 +1,51 @@
 # MeshReloadFramework
 
 An SKSE plugin for Skyrim SE and AE that reloads meshes in game after their bytes changed (a runtime patcher's new
-output, a swapped file), without a cell or save reload. Other plugins drive it through its exports. VR is not
-supported.
+output, a swapped file), without a cell or save reload. Other plugins drive it through its exports, scripts through its
+Papyrus functions, and you through the `mrf` console command, which can also watch a loose file and reload its mesh
+each time it changes. VR is not supported.
 
 ## Exports
 
 Look them up with `GetProcAddress` on `MeshReloadFramework.dll`; the types are in
 [include/MeshReloadFramework.h](include/MeshReloadFramework.h), which you can copy into your project.
 
-| Export | Reloads |
-| --- | --- |
-| `bool MRF_ReloadMesh(const char* path)` | Everything that shows the mesh. The path is relative to `Data`, with or without `meshes\`. |
-| `bool MRF_ReloadReference(std::uint32_t refFormID)` | One reference's 3D. An actor rebuilds its parts, head and animation objects. |
-| `bool MRF_ReloadBase(std::uint32_t baseFormID)` | Every loaded reference of the base, and every actor part, effect and grass type that comes from it. |
-| `void MRF_ForEachLoadedModel(callback, context)` | Not a reload: calls back for each model the loaded game shows, with its path, record and form. Preloads and the particle pool are not listed. Main thread only. |
+| Export | Does | Thread |
+| --- | --- | --- |
+| `bool MRF_ReloadMesh(const char* path)` | Reloads everything that shows the mesh. The path is relative to `Data`, with or without `meshes\`. | Any |
+| `bool MRF_ReloadReference(std::uint32_t refFormID)` | Reloads one reference's 3D. An actor rebuilds its parts, head and animation objects. | Any |
+| `bool MRF_ReloadBase(std::uint32_t baseFormID)` | Reloads every loaded reference of the base, and every actor part, effect and grass type that comes from it. | Any |
+| `void MRF_ForEachLoadedModel(callback, context)` | Not a reload: calls back for each model the loaded game shows, with its path, record and form. Preloads and the particle pool are not listed. | Main |
+| `bool MRF_RegisterReloadDoneCallback(callback, context)` | Calls back on the main thread with the requests that are done (below). False for a null callback or one registered already with the context. | Any |
+| `bool MRF_UnregisterReloadDoneCallback(callback, context)` | Stops that callback. False when it was not registered. | Any |
+| `bool MRF_WatchMesh(const char* path)` | Reloads the mesh, as `MRF_ReloadMesh`, each time its loose file changes (below). False when the game does not read a loose file at the path. | Any |
+| `bool MRF_UnwatchMesh(const char* path)` | Stops watching the path. False when it was not watched. | Any |
+| `bool MRF_WatchReference(std::uint32_t refFormID)` | Reloads the reference, as `MRF_ReloadReference`, each time a loose file of the models it shows now changes. False when the game reads none of them loose. | Main |
+| `bool MRF_UnwatchReference(std::uint32_t refFormID)` | Stops watching for the reference. False when it was not watched. | Any |
+| `bool MRF_WatchBase(std::uint32_t baseFormID)` | Reloads what comes from the form, as `MRF_ReloadBase`, each time a loose file of the models that reload covers now changes. False when the game reads none of them loose. | Main |
+| `bool MRF_UnwatchBase(std::uint32_t baseFormID)` | Stops watching for the form. False when it was not watched. | Any |
 
-The reload calls are thread-safe and only queue the request. It runs on the main thread at the next frame, and
-requests that arrive meanwhile join the same pass. They return false while no data is loaded.
+The reload calls only queue the request. It runs on the main thread at the next frame, and requests that arrive
+meanwhile join the same pass. They return false while no data is loaded.
+
+The done callback gets the paths, references and bases asked for (`MRF_ReloadDone`) once the pass that took them ran
+and what it left for later reloaded too, a frame after that pass, when the actors it rebuilt have built their parts.
+What waits: a path a holder outside the reload kept, which is requested again a few frames later (a head part the old
+head lets go of a frame later), and a reference that could not be reloaded yet (the model loader is loading it,
+telekinesis holds it). A path given up on after its retries is reported then, and a new game or a save load ends what
+waits and reports it. Every caller's requests are reported, the console's and the watcher's too, so look for yours; a
+request made twice before it is done is reported once. An actor part the model loader is still loading can show a few
+frames after its report.
+
+A watch reloads what it names the way the reload of that kind does: a path everything that shows the mesh, a
+reference only that reference, a base what `MRF_ReloadBase` covers. Its files are the loose files under `Data`, as the
+game resolves them: a mod manager's virtual file system (MO2's) gives the winning mod's file. For a reference or a base
+they are those of the models it shows when the watch begins. The game loads only the loose files it had when it
+started, so those are the ones a watch is for: a file made later is not loaded until the game restarts. A file the game
+reads from somewhere else is not watched: an archive's (which outranks a loose file the game did not have at startup)
+or a stream a plugin registered. A thread checks each watched file's time and size twice a second, and once a change
+held for a check (the tool writing it is done) requests the reload. Removing the file counts as a change. Watching what
+is watched again returns true and changes nothing.
 
 ```cpp
 #include "MeshReloadFramework.h"
@@ -29,12 +57,81 @@ if (auto* const module = GetModuleHandleW(L"MeshReloadFramework.dll")) {
 }
 ```
 
+## Papyrus
+
+Scripts call the exports through the `MeshReloadFramework` script's global functions, which carry the exports' `MRF_`
+prefix, in [papyrus/Source/Scripts/MeshReloadFramework.psc](papyrus/Source/Scripts/MeshReloadFramework.psc). A release
+ships it compiled in `Scripts` and its source in `Source\Scripts`, to compile against.
+
+| Function | Calls |
+| --- | --- |
+| `bool MeshReloadFramework.MRF_ReloadMesh(string asPath)` | `MRF_ReloadMesh`. Forward slashes work in the path, which spares the escapes a backslash needs in a Papyrus string. |
+| `bool MeshReloadFramework.MRF_ReloadReference(ObjectReference akReference)` | `MRF_ReloadReference`. |
+| `bool MeshReloadFramework.MRF_ReloadBase(Form akBase)` | `MRF_ReloadBase`. |
+| `string[] MeshReloadFramework.MRF_GetLoadedModels(string asFilter = "")` | `MRF_ForEachLoadedModel`: each path once, sorted; with a filter, the paths that contain it, case-insensitively. Waits up to a frame. |
+| `Form[] MeshReloadFramework.MRF_GetLoadedModelForms(string asPath)` | `MRF_ForEachLoadedModel`: the forms that own a model shown at the path, each once. Waits up to a frame. |
+| `bool MeshReloadFramework.MRF_WatchMesh(string asPath)` | `MRF_WatchMesh`. |
+| `bool MeshReloadFramework.MRF_UnwatchMesh(string asPath)` | `MRF_UnwatchMesh`. |
+| `bool MeshReloadFramework.MRF_WatchReference(ObjectReference akReference)` | `MRF_WatchReference`. Waits up to a frame. |
+| `bool MeshReloadFramework.MRF_UnwatchReference(ObjectReference akReference)` | `MRF_UnwatchReference`. |
+| `bool MeshReloadFramework.MRF_WatchBase(Form akBase)` | `MRF_WatchBase`. Waits up to a frame. |
+| `bool MeshReloadFramework.MRF_UnwatchBase(Form akBase)` | `MRF_UnwatchBase`. |
+
+The functions return false for None or an empty path, and otherwise as the exports do, without a message. Those that
+walk what the game shows run on the main thread, so a call waits up to a frame; the others return at once. The record
+pointer and the weight counterpart flag of `MRF_LoadedModel` have no Papyrus equivalent.
+
+The done callback reaches scripts as SKSE mod events, one per request, for `RegisterForModEvent`:
+
+| Event | Arguments |
+| --- | --- |
+| `MRF_MeshReloaded` | `strArg`: the path, spelled as `MRF_GetLoadedModels` spells paths (lowercase, backslashes, under `meshes\`). Also sent for a watched path's change. |
+| `MRF_ReferenceReloaded` | `sender`: the reference. Also sent for a watched reference's change. |
+| `MRF_BaseReloaded` | `sender`: the base form. Also sent for a watched base's change. |
+
+```papyrus
+MeshReloadFramework.MRF_ReloadMesh("clutter/barrel01.nif")
+RegisterForModEvent("MRF_MeshReloaded", "OnMeshReloaded")
+string[] ironArmor = MeshReloadFramework.MRF_GetLoadedModels("armor/iron/")
+
+Event OnMeshReloaded(string asEventName, string asPath, float afNumArg, Form akSender)
+    if asPath == "meshes\\clutter\\barrel01.nif"
+        ; done
+    endif
+EndEvent
+```
+
+## Console
+
+`<target>` is a mesh path (quoted when it has spaces), a reference's form ID or a base's form ID, as the console prints
+form IDs. The three commands that take one use the reference selected in the console (clicked, or picked with `prid`)
+without it.
+
+| Command | Does |
+| --- | --- |
+| `mrf reload <target>` | Reloads it: everything that shows the mesh, the reference, or what comes from the base, as `MRF_ReloadMesh`, `MRF_ReloadReference` and `MRF_ReloadBase`. |
+| `mrf watch <target>` | Reloads it that way each time a loose file of its meshes changes, as `MRF_WatchMesh`, `MRF_WatchReference` and `MRF_WatchBase`. Says the watch is unsupported when the game reads none of its meshes from a loose file. |
+| `mrf unwatch <target>` | Stops that watch. |
+| `mrf unwatchall` | Stops every watch, the ones other plugins and scripts made too. |
+| `mrf reload` | Reloads the selected reference. |
+| `mrf watch` | Watches the selected reference. |
+| `mrf unwatch` | Stops watching the selected reference. |
+
+The command prints what it asked for, and again once it is done; a watch's reloads are printed too, and every line goes
+to the framework's log as well. `mrf` alone, or `mrf help`, prints how to use it. It replaces no command of the game's:
+the console menu's callback for the line typed is wrapped each time the menu opens, a line that starts with `mrf` runs
+in the framework and every other line goes on to the game. A line the console menu does not run (a batch file's, one
+another plugin compiles itself) does not reach it.
+
 ## What is reloaded
 
 `MRF_ReloadMesh` lets go of every holder of the old model, has the engine release what only its databases hold, as at a
 worldspace change, and has it load the mesh again, in one task between two frames. A model that something the reload
 does not reach still holds through the release is retired from the database: that holder keeps the old model until it
-lets go, and every later load reads the new bytes. 🟢 reloads as if the game had loaded the new mesh, 🟡 reloads with a
+lets go, and every later load reads the new bytes. `MRF_ReloadReference` and `MRF_ReloadBase` reload only what comes
+from the reference or the form (an art object's, grass type's or addon node's path is reloaded as `MRF_ReloadMesh`
+reloads it): another reference that shows the same mesh keeps the old model, which is retired, so that reference shows
+the new one once it loads its 3D again. 🟢 reloads as if the game had loaded the new mesh, 🟡 reloads with a
 caveat and 🔴 is not reloaded; the notes say why. The last column names what the reload does for a row besides
 unloading the 3D and loading it again (— for nothing). Every request also has the engine release what only its
 databases hold, empties the cell buffer when a buffered cell keeps a changed model, and retires what a holder the
@@ -140,8 +237,16 @@ later, so the path is requested again 2, 4, 8, 16, 32 and 64 frames later, and a
 `dist/SKSE/Plugins`. One DLL serves SE and AE: CommonLibSSE-NG resolves addresses through the Address Library. VR
 support is compiled out.
 
+It also stages the Papyrus script in `dist/Scripts` and its source in `dist/Source/Scripts`. The compiled script is
+committed, as building it takes the Creation Kit: after changing the `.psc`, run `buildPapyrus.ps1`, which compiles it
+with the Creation Kit's compiler against the vanilla sources (extracted from `Data\Scripts.zip` when they are not), and
+commit the `.pex`. It finds the game through `-SkyrimPath`, `SKYRIM_PATH`, the registry or the Steam libraries.
+
 ## Testing
 
 The matrix above comes from the in-game tests in [test/](test/README.md): a test plugin that serves substitute bytes
 for a mesh, reloads it and checks what the game shows, driven by a PowerShell runner that sets an MO2 instance up and
-puts it back afterwards. Build with `-DMRF_BUILD_TESTS=ON` to get the plugin.
+puts it back afterwards. Every export, Papyrus function, mod event and console command in the tables above has a case
+too: the Papyrus ones call the script as a script does, the console ones type in the console. Build with
+`-DMRF_BUILD_TESTS=ON` to get the plugin; `./test/Invoke-MRFTests.ps1 -Coverage` checks, without the game, that every
+matrix row and every entry of those tables has a case.
