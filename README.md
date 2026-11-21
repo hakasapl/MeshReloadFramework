@@ -138,66 +138,73 @@ databases hold, empties the cell buffer when a buffered cell keeps a changed mod
 reload does not reach keeps. The rows were tested in game on AE 1.7.104 with the tests in
 [test/](test/README.md), except as the paragraph under the table says; SE 1.5.97 is checked against its executable only.
 
-| Model | Reloads correctly | Notes | Beyond reloading the 3D |
-| --- | :---: | --- | --- |
-| **Objects and the world** | | | |
-| Placed objects (statics, clutter, furniture, doors, activators, flora, plants, trees) | 🟢 | Clutter that physics moved reloads where it came to rest, at the same angle: the engine keeps its reference at its body. | Sounds that follow the object (a light's loop) are moved to the new 3D. |
-| Scaled objects | 🟢 |  | — |
-| Statics with a directional material (snow, moss), scaled or not | 🟢 |  | — |
-| Lights and movable statics with a model | 🟢 |  | — |
-| Animated containers and objects | 🟢 |  | — |
-| An object the player holds or an actor sits on | 🟢 | It reloads where it is: the player grabs it again, and an actor on it is linked back to the marker it used. | The player grabs it again with the engine's grab once the new 3D is in; an actor on it is let go of the furniture first and linked back to the same marker after. |
-| An object the model loader is still loading | 🟢 | Reloaded a few frames later, once it has loaded. | Requested again a few frames later. |
-| Hazards | 🟢 |  | The hazard lets go of its model handle and loads the model again at its own update, instead of the cell's attach. |
-| Placed water | 🟢 |  | Its water is taken out of the water system and the water collision manager and added back, as the cell's detach and attach do (Set3D does neither). |
-| Generated water (lakes, sea) | 🟢 |  | The water system builds the water again from the new template. |
-| Water templates (displacement, cell water, ripples) | 🟢 |  | The water system loads its templates again and rebuilds the water built from them. |
-| Destruction stages a base preloads | 🟢 |  | The base's destruction preload is dropped and made again. |
-| An object showing a damaged stage | 🟢 |  | — |
-| Master particle systems (candle flames, chimney smoke, fire sparks) | 🟢 |  | The particle system manager lets go of the master; the nodes that showed it are registered with it again after the load. |
-| Grass | 🟢 | A cell whose grass instances are not in memory has its grass generated again. | Each changed grass type is taken down with a copy of its cells' instance groups, built again from the new file, and given the groups back with their fade-in. A cell whose instances are not in memory has its grass generated again. |
-| Object and terrain LOD blocks (`.bto`, `.btr`) | 🟢 |  | The loaded blocks are unloaded and loaded again through the LOD system. |
-| Tree LOD (`.btt`) | 🟢 | Its blocks place billboards from the worldspace's tree LOD texture, so no tree mesh shows in them; a changed `.btt` reloads as the other LOD blocks do. | The loaded blocks are unloaded and loaded again through the LOD system. |
-| **Actors** | | | |
-| Armor and weapon parts, first person too | 🟢 | A background helmet and the player's weapons show up a frame later, as after an equipment change; a part still loading is rebuilt once it has loaded. | Not a 3D reload: the changed parts come off the biped and the actor's model update builds them again, as at an equipment change. |
-| Facegen heads | 🟢 | An actor too far away to have high process data gets its head built again as the console's `mfg` builds one. | Not a 3D reload: the head comes off and is built again by the actor's model update, or, for an actor without high process data, as the console's `mfg` builds one. |
-| Heads built from head parts (hair, eyes, brows) | 🟢 | The old head lets go of its parts a frame later, and the head is built again then; an actor far away too. | As facegen heads, a frame later, once the old head lets go of its parts. |
-| Skeletons, of living and dead actors and the player's first person | 🟡 | The whole 3D reloads, as a race change does, and goes on with its animation state, as after a save load; an actor far away too. A dead body is built again in the new skeleton's pose and its ragdoll falls again, up to about 120 units from where it lay: the skeleton step gives it a new ragdoll, which the havok state the unload saves does not carry over to. | A living actor's animation graph state is saved before the unload, as a save saves it, and the load restores it. Nothing for a dead actor. |
-| Animation objects (mugs, brooms, axes) | 🟢 | They show up a frame later; one still loading is rebuilt once it has loaded. | The actor's animation objects are removed and requested again, as its animation graph requests them. |
-| An actor riding a horse | 🟢 | The rider stays on while the horse reloads. | — |
-| Decapitated heads and necks (the race's decapitation armor) | 🟢 | A decapitated actor wears it as an armor part, and the copies a race keeps for the session once an actor of it lost its head are loaded again. | The copies the race keeps for the session let go and are preloaded again. |
-| Head part morphs (`.tri`) | 🟢 | Every loaded head with the part is built again. The face-gen manager's cached model of the part goes, and the face morph database reads the file again. | The face-gen manager's cached models of the changed head parts are erased, and a `.tri` that a head still holds is retired from the face morph database. |
-| **Effects and magic** | | | |
-| Art effects on references (hit, script, enchantment art) | 🟢 |  | Effects on a reloaded reference come off before the unload and go on the new 3D after; one whose art changed gets a new clone task. |
-| Light spells (Candlelight) | 🟢 |  | The effect's light comes off with its art and comes back with the new art. |
-| Shader effects and their addon models | 🟢 |  | The effect's emitters and addon models are taken down and built again on the new 3D by its own initialization. |
-| Summon portals | 🟢 | One already playing gets its art cloned again, as one still cloning it does. | A portal already showing its art lets go of it and gets a new clone task. |
-| Casting art on readied hands | 🟢 |  | Detached from the hand and set again, which the caster's update clones from the new model. |
-| Models equipped spells preload | 🟢 |  | The spell's preload lets go of its models and preloads them again. |
-| Bound weapons | 🟢 |  | As armor and weapon parts. |
-| Projectiles | 🟢 | One already in flight shows the new mesh, with its speed, target, light and sounds. | Not a reload of the reference: its 3D is replaced in place by a clone of the new model, through Set3D, which keeps the transform; its light, sounds and havok follow. The clone pools actors keep for their arrows let go. |
-| Projectile muzzle flashes | 🟢 | A flash showing goes, as a weapon change ends it; the next shot shows the new mesh. | A flash showing is cleared. |
-| Explosions | 🟢 | One already playing shows the new mesh and keeps its age. | Not a reload of the reference: its 3D is replaced in place by a clone of the new model, through Set3D; its light, sounds and controllers follow. |
-| Impact effects (blood sprays, sparks, arrow impacts) | 🟢 | Ones already playing show the new mesh and keep their age. | The playing particle's object is replaced under its parent by a clone of the new model, with the old one's local transform. |
-| Default water splash (the engine's particle pool) | 🟢 | Splashes already playing show the new mesh. | As impact effects, for the clones the particle pool lent out; the pool is filled again from the new model. |
-| Arrows stuck in the world | 🟢 | They show the new mesh where they are. | As projectiles. |
-| Arrows stuck in actors | 🟢 | They show the new mesh on the same bone, with the time they had left. | The arrow's 3D is replaced on its bone by a clone of the new model, with its collision stripped as the engine strips it. |
-| Debris | 🟢 | A piece already falling is spawned again with the new mesh where it is, moving as it moved, with the time it had left. | Not a reload: a new piece is spawned through the debris constructor at the old piece's body transform, with its velocities and the time it had left, and the old piece is killed. |
-| Decals on objects and blood on weapons | 🟢 | They go on the new 3D, as a save load puts saved decals back, with the time they had left. | Decals: each is recorded as a save records it and applied to the new 3D as a save load applies one, with its age and lifetime copied. Weapon blood: added to the new weapon with the old one's alpha and the time it had left. |
-| Blood on actors' armor and skin | 🟡 | Blood on a rebuilt part goes with it, as at an equipment change. The engine keeps it as a copy of the part's vertices it covers, and the box it was projected through in the part's own space, which meets the body only in the pose of the hit, so it cannot be applied to the new part as it was. | — |
-| **Camera** | | | |
-| Camera shake (`actors\character\camerashake.nif`, `Game.ShakeCamera`) | 🟢 | The player camera loads it once; it is loaded again. | The camera's shake model is reset and its handle let go of; the camera's own init loads it again. |
-| **Sky and map** | | | |
-| Atmosphere and clouds | 🟢 |  | Built again by the sky's own init. |
-| Stars | 🟢 |  | The stars let go of their model and load it again at the sky's next exterior update. |
-| Aurora | 🟢 |  | Built again by the sky. |
-| World map cloud bank | 🟢 |  | Loaded again by the world map. |
-| **Menus** | | | |
-| A menu's 3D item preview (inventory, magic, crafting) | 🟢 | The preview shows the new mesh while the menu is open. | The preview ends and is set up again, loading the selected item. |
-| Models a menu loads while open (the skills menu's sky) | 🟢 |  | — |
-| Lockpicking models | 🟢 | The preload the first game load makes is loaded again too. | The preload the first game load makes lets go of its handles and preloads again. |
-| **Loaded on demand** | | | |
-| Models the engine loads when it needs them (menu fog, logo, loading screen models, explosion water splashes, dragon crash furrows) | 🟢 |  | — |
+Through says which requests reach a row. `any` is a path, a reference or a base request; when a base only reaches the
+row through some forms, they are named. `path` is a path request only: `MRF_ReloadMesh`, `MRF_WatchMesh`, or `mrf
+reload` and `mrf watch` with a path, as nothing there is a reference whose form ID could name it. A base request for an
+art object, a grass type or an addon node reloads its model's path, as a path request does. The cases reload by path,
+except the export, Papyrus, console and done cases, which reload placed objects by reference and by base too; the other
+rows' reference and base entries come from what the reload code reaches.
+
+| Model | Reloads correctly | Through | Notes | Beyond reloading the 3D |
+| --- | :---: | --- | --- | --- |
+| **Objects and the world** | | | | |
+| Placed objects (statics, clutter, furniture, doors, activators, flora, plants, trees) | 🟢 | any | Clutter that physics moved reloads where it came to rest, at the same angle: the engine keeps its reference at its body. | Sounds that follow the object (a light's loop) are moved to the new 3D. |
+| Scaled objects | 🟢 | any |  | — |
+| Statics with a directional material (snow, moss), scaled or not | 🟢 | any |  | — |
+| Lights and movable statics with a model | 🟢 | any |  | — |
+| Animated containers and objects | 🟢 | any |  | — |
+| An object the player holds or an actor sits on | 🟢 | any | It reloads where it is: the player grabs it again, and an actor on it is linked back to the marker it used. | The player grabs it again with the engine's grab once the new 3D is in; an actor on it is let go of the furniture first and linked back to the same marker after. |
+| An object the model loader is still loading | 🟢 | any | Reloaded a few frames later, once it has loaded. | Requested again a few frames later. |
+| Hazards | 🟢 | any |  | The hazard lets go of its model handle and loads the model again at its own update, instead of the cell's attach. |
+| Placed water | 🟢 | any |  | Its water is taken out of the water system and the water collision manager and added back, as the cell's detach and attach do (Set3D does neither). |
+| Generated water (lakes, sea) | 🟢 | path |  | The water system builds the water again from the new template. |
+| Water templates (displacement, cell water, ripples) | 🟢 | path |  | The water system loads its templates again and rebuilds the water built from them. |
+| Destruction stages a base preloads | 🟢 | path |  | The base's destruction preload is dropped and made again. |
+| An object showing a damaged stage | 🟢 | any |  | — |
+| Master particle systems (candle flames, chimney smoke, fire sparks) | 🟢 | path, base (the addon node) |  | The particle system manager lets go of the master; the nodes that showed it are registered with it again after the load. |
+| Grass | 🟢 | path, base (the grass type) | A cell whose grass instances are not in memory has its grass generated again. | Each changed grass type is taken down with a copy of its cells' instance groups, built again from the new file, and given the groups back with their fade-in. A cell whose instances are not in memory has its grass generated again. |
+| Object and terrain LOD blocks (`.bto`, `.btr`) | 🟢 | path |  | The loaded blocks are unloaded and loaded again through the LOD system. |
+| Tree LOD (`.btt`) | 🟢 | path | Its blocks place billboards from the worldspace's tree LOD texture, so no tree mesh shows in them; a changed `.btt` reloads as the other LOD blocks do. | The loaded blocks are unloaded and loaded again through the LOD system. |
+| **Actors** | | | | |
+| Armor and weapon parts, first person too | 🟢 | any (base: the armor, addon or weapon) | A background helmet and the player's weapons show up a frame later, as after an equipment change; a part still loading is rebuilt once it has loaded. | Not a 3D reload: the changed parts come off the biped and the actor's model update builds them again, as at an equipment change. |
+| Facegen heads | 🟢 | any (base: the NPC) | An actor too far away to have high process data gets its head built again as the console's `mfg` builds one. | Not a 3D reload: the head comes off and is built again by the actor's model update, or, for an actor without high process data, as the console's `mfg` builds one. |
+| Heads built from head parts (hair, eyes, brows) | 🟢 | any (base: the head part or NPC) | The old head lets go of its parts a frame later, and the head is built again then; an actor far away too. | As facegen heads, a frame later, once the old head lets go of its parts. |
+| Skeletons, of living and dead actors and the player's first person | 🟡 | any (base: the race or NPC) | The whole 3D reloads, as a race change does, and goes on with its animation state, as after a save load; an actor far away too. A dead body is built again in the new skeleton's pose and its ragdoll falls again, up to about 120 units from where it lay: the skeleton step gives it a new ragdoll, which the havok state the unload saves does not carry over to. | A living actor's animation graph state is saved before the unload, as a save saves it, and the load restores it. Nothing for a dead actor. |
+| Animation objects (mugs, brooms, axes) | 🟢 | any (base: the animation object) | They show up a frame later; one still loading is rebuilt once it has loaded. | The actor's animation objects are removed and requested again, as its animation graph requests them. |
+| An actor riding a horse | 🟢 | any | The rider stays on while the horse reloads. | — |
+| Decapitated heads and necks (the race's decapitation armor) | 🟢 | path (a reference or base rebuilds the worn part, not the race's copies) | A decapitated actor wears it as an armor part, and the copies a race keeps for the session once an actor of it lost its head are loaded again. | The copies the race keeps for the session let go and are preloaded again. |
+| Head part morphs (`.tri`) | 🟢 | path | Every loaded head with the part is built again. The face-gen manager's cached model of the part goes, and the face morph database reads the file again. | The face-gen manager's cached models of the changed head parts are erased, and a `.tri` that a head still holds is retired from the face morph database. |
+| **Effects and magic** | | | | |
+| Art effects on references (hit, script, enchantment art) | 🟢 | path, base (the art object) |  | Effects on a reloaded reference come off before the unload and go on the new 3D after; one whose art changed gets a new clone task. |
+| Light spells (Candlelight) | 🟢 | path, base (the art object) |  | The effect's light comes off with its art and comes back with the new art. |
+| Shader effects and their addon models | 🟢 | path |  | The effect's emitters and addon models are taken down and built again on the new 3D by its own initialization. |
+| Summon portals | 🟢 | path, base (the art object) | One already playing gets its art cloned again, as one still cloning it does. | A portal already showing its art lets go of it and gets a new clone task. |
+| Casting art on readied hands | 🟢 | path, base (the art object) |  | Detached from the hand and set again, which the caster's update clones from the new model. |
+| Models equipped spells preload | 🟢 | path, base (an art object) |  | The spell's preload lets go of its models and preloads them again. |
+| Bound weapons | 🟢 | any (base: the weapon) |  | As armor and weapon parts. |
+| Projectiles | 🟢 | path | One already in flight shows the new mesh, with its speed, target, light and sounds. | Not a reload of the reference: its 3D is replaced in place by a clone of the new model, through Set3D, which keeps the transform; its light, sounds and havok follow. The clone pools actors keep for their arrows let go. |
+| Projectile muzzle flashes | 🟢 | path | A flash showing goes, as a weapon change ends it; the next shot shows the new mesh. | A flash showing is cleared. |
+| Explosions | 🟢 | path | One already playing shows the new mesh and keeps its age. | Not a reload of the reference: its 3D is replaced in place by a clone of the new model, through Set3D; its light, sounds and controllers follow. |
+| Impact effects (blood sprays, sparks, arrow impacts) | 🟢 | path | Ones already playing show the new mesh and keep their age. | The playing particle's object is replaced under its parent by a clone of the new model, with the old one's local transform. |
+| Default water splash (the engine's particle pool) | 🟢 | path | Splashes already playing show the new mesh. | As impact effects, for the clones the particle pool lent out; the pool is filled again from the new model. |
+| Arrows stuck in the world | 🟢 | path | They show the new mesh where they are. | As projectiles. |
+| Arrows stuck in actors | 🟢 | path | They show the new mesh on the same bone, with the time they had left. | The arrow's 3D is replaced on its bone by a clone of the new model, with its collision stripped as the engine strips it. |
+| Debris | 🟢 | path | A piece already falling is spawned again with the new mesh where it is, moving as it moved, with the time it had left. | Not a reload: a new piece is spawned through the debris constructor at the old piece's body transform, with its velocities and the time it had left, and the old piece is killed. |
+| Decals on objects and blood on weapons | 🟢 | any (with what they are on) | They go on the new 3D, as a save load puts saved decals back, with the time they had left. | Decals: each is recorded as a save records it and applied to the new 3D as a save load applies one, with its age and lifetime copied. Weapon blood: added to the new weapon with the old one's alpha and the time it had left. |
+| Blood on actors' armor and skin | 🟡 | any (with the part) | Blood on a rebuilt part goes with it, as at an equipment change. The engine keeps it as a copy of the part's vertices it covers, and the box it was projected through in the part's own space, which meets the body only in the pose of the hit, so it cannot be applied to the new part as it was. | — |
+| **Camera** | | | | |
+| Camera shake (`actors\character\camerashake.nif`, `Game.ShakeCamera`) | 🟢 | path | The player camera loads it once; it is loaded again. | The camera's shake model is reset and its handle let go of; the camera's own init loads it again. |
+| **Sky and map** | | | | |
+| Atmosphere and clouds | 🟢 | path |  | Built again by the sky's own init. |
+| Stars | 🟢 | path |  | The stars let go of their model and load it again at the sky's next exterior update. |
+| Aurora | 🟢 | path |  | Built again by the sky. |
+| World map cloud bank | 🟢 | path |  | Loaded again by the world map. |
+| **Menus** | | | | |
+| A menu's 3D item preview (inventory, magic, crafting) | 🟢 | path | The preview shows the new mesh while the menu is open. | The preview ends and is set up again, loading the selected item. |
+| Models a menu loads while open (the skills menu's sky) | 🟢 | path |  | — |
+| Lockpicking models | 🟢 | path | The preload the first game load makes is loaded again too. | The preload the first game load makes lets go of its handles and preloads again. |
+| **Loaded on demand** | | | | |
+| Models the engine loads when it needs them (menu fog, logo, loading screen models, explosion water splashes, dragon crash furrows) | 🟢 | path |  | — |
 
 Not in the table: a mesh merged into an object LOD `.bto`, which is part of that `.bto` and changes when the `.bto` is
 generated again and reloaded. Nor, as the tests found nothing to reload: static collections (the vanilla game places none), addon nodes
