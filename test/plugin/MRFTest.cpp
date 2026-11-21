@@ -2660,6 +2660,66 @@ public:
     }
 };
 
+// ---------------------------------------------------------------------------------------------------------- watch provider
+
+// The test plugin as a watch provider, as a runtime patcher would be: it takes the watches of the paths "provide" lists,
+// which it serves, and declines the rest. "servechange" serves a path new bytes and tells MRF, as the patcher would once
+// it rebuilt a stream. "listen" has MRF_WatchFile report a file's changes.
+std::mutex s_providerMutex;
+std::unordered_set<std::string> s_providing; // Paths "provide" lists.
+std::unordered_set<std::string> s_provided; // Paths MRF asked it to watch and it took, until MRF lets go of them.
+std::vector<std::string> s_changes; // Files MRF_WatchFile reported, in order.
+
+bool provideWatch(const char* path, void*)
+{
+    const std::scoped_lock lock(s_providerMutex);
+    if (!s_providing.contains(lower(path))) {
+        return false;
+    }
+    s_provided.insert(lower(path));
+    return true;
+}
+
+void provideUnwatch(const char* path, void*)
+{
+    const std::scoped_lock lock(s_providerMutex);
+    s_provided.erase(lower(path));
+}
+
+void recordChange(const char* path, void*)
+{
+    const std::scoped_lock lock(s_providerMutex);
+    s_changes.emplace_back(path);
+}
+
+bool registerProvider()
+{
+    const auto fn = frameworkExport<MRF_RegisterWatchProviderFn>("MRF_RegisterWatchProvider");
+    return fn && fn(provideWatch, provideUnwatch, nullptr);
+}
+
+std::string probeProvider(const std::unordered_set<std::string>& paths, const char* name)
+{
+    const std::scoped_lock lock(s_providerMutex);
+    std::vector<std::string> sorted(paths.begin(), paths.end());
+    std::ranges::sort(sorted);
+    std::string text = name;
+    for (const auto& path : sorted) {
+        text += "\n  " + path;
+    }
+    return text;
+}
+
+std::string probeChanges()
+{
+    const std::scoped_lock lock(s_providerMutex);
+    std::string text = "changes";
+    for (const auto& path : s_changes) {
+        text += "\n  " + path;
+    }
+    return text + std::format("\n  total {}", s_changes.size());
+}
+
 void listenForDone()
 {
     if (const auto fn = frameworkExport<MRF_RegisterReloadDoneCallbackFn>("MRF_RegisterReloadDoneCallback")) {
@@ -2669,6 +2729,7 @@ void listenForDone()
     if (auto* const source = SKSE::GetModCallbackEventSource()) {
         source->AddEventSink(&sink);
     }
+    std::ignore = registerProvider();
 }
 
 std::string probeRecorded(const char* name, const std::vector<std::string>& lines, const std::string& filter)
@@ -2825,6 +2886,8 @@ const std::map<std::string, std::pair<Command, const char*>>& probes()
         {"done", {[](const Arguments& a) { return probeRecorded("done", s_done, a.at(0)); }, "[filter]: what MRF_RegisterReloadDoneCallback reported since donereset"}},
         {"modevents", {[](const Arguments& a) { return probeRecorded("modevents", s_modEvents, a.at(0)); }, "[filter]: the MRF_ mod events since donereset, name|strArg|sender"}},
         {"gamehour", {[](const Arguments&) { return probeGameHour(); }, "the GameHour global"}},
+        {"provided", {[](const Arguments&) { return probeProvider(s_provided, "provided"); }, "the paths MRF asked the test plugin's provider to watch, and it took"}},
+        {"changes", {[](const Arguments&) { return probeChanges(); }, "the files MRF_WatchFile reported changed since changesreset"}},
         {"served", {[](const Arguments& a) { return std::format("served {} {}", lower(a.at(0)), s_originals.contains(lower(a.at(0))) ? "yes" : "no"); }, "<path>: whether serve or restore put the path in the resource registry, which outranks loose files"}},
         {"loose", {[](const Arguments& a) {
                        std::error_code error;
@@ -2936,6 +2999,46 @@ const std::map<std::string, std::pair<Command, const char*>>& commands()
                              return std::format("MRF_UnwatchBase({}) = {}", a.at(0), fn && fn(a.id(0)));
                          },
                          "<form>: MRF_UnwatchBase"}},
+        {"provide", {[](const Arguments& a) {
+                         const std::scoped_lock lock(s_providerMutex);
+                         s_providing.insert(lower(a.at(0)));
+                         return "providing " + lower(a.at(0));
+                     },
+                     "<path>: the provider takes watches of the path (serve it too)"}},
+        {"unprovide", {[](const Arguments& a) {
+                           const std::scoped_lock lock(s_providerMutex);
+                           s_providing.erase(lower(a.at(0)));
+                           return "not providing " + lower(a.at(0));
+                       },
+                       "<path>: the provider declines watches of the path again"}},
+        {"providerstop", {[](const Arguments&) {
+                              const auto fn = frameworkExport<MRF_UnregisterWatchProviderFn>("MRF_UnregisterWatchProvider");
+                              return std::format("MRF_UnregisterWatchProvider = {}", fn && fn(provideWatch, nullptr));
+                          },
+                          "unregisters the test plugin's watch provider"}},
+        {"providerstart", {[](const Arguments&) { return std::format("MRF_RegisterWatchProvider = {}", registerProvider()); }, "registers it again"}},
+        {"servechange", {[](const Arguments& a) {
+                             const auto served = serveFrom(a.at(0), a.at(1));
+                             const auto fn = frameworkExport<MRF_NotifyStreamChangedFn>("MRF_NotifyStreamChanged");
+                             return std::format("{}\nMRF_NotifyStreamChanged({}) = {}", served, a.at(0), fn && fn(a.at(0).c_str()));
+                         },
+                         "<path>|<source>: serves the path the source's bytes and calls MRF_NotifyStreamChanged"}},
+        {"listen", {[](const Arguments& a) {
+                        const auto fn = frameworkExport<MRF_WatchFileFn>("MRF_WatchFile");
+                        return std::format("MRF_WatchFile({}) = {}", a.at(0), fn && fn(a.at(0).c_str(), recordChange, nullptr));
+                    },
+                    "<path>: MRF_WatchFile, recording its changes for probe changes"}},
+        {"unlisten", {[](const Arguments& a) {
+                          const auto fn = frameworkExport<MRF_UnwatchFileFn>("MRF_UnwatchFile");
+                          return std::format("MRF_UnwatchFile({}) = {}", a.at(0), fn && fn(a.at(0).c_str(), recordChange, nullptr));
+                      },
+                      "<path>: MRF_UnwatchFile"}},
+        {"changesreset", {[](const Arguments&) {
+                              const std::scoped_lock lock(s_providerMutex);
+                              s_changes.clear();
+                              return std::string("changes reset");
+                          },
+                          "forgets the changes MRF_WatchFile reported"}},
         {"donestop", {[](const Arguments&) {
                           const auto fn = frameworkExport<MRF_UnregisterReloadDoneCallbackFn>("MRF_UnregisterReloadDoneCallback");
                           return std::format("MRF_UnregisterReloadDoneCallback = {}", fn && fn(recordDone, nullptr));

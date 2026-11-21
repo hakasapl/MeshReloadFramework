@@ -87,5 +87,47 @@ using MRF_UnwatchReferenceFn = bool (*)(std::uint32_t refFormID);
 using MRF_WatchBaseFn = bool (*)(std::uint32_t baseFormID);
 /// @brief Thread-safe: stops watching for the form. False when it was not watched.
 using MRF_UnwatchBaseFn = bool (*)(std::uint32_t baseFormID);
+
+/// @brief A watch provider's (MRF_RegisterWatchProviderFn): a watch began for a path the game reads from a stream the
+/// provider registered. True when the provider watches what the stream is made of and will call
+/// MRF_NotifyStreamChanged once the stream has new bytes; false declines the watch. Asking for a path it watches
+/// already changes nothing. Called on the thread that watches (any for a path, the main thread for a reference or a
+/// base), with no lock of MRF's held.
+using MRF_WatchProviderWatchFn = bool (*)(const char* path,
+                                          void* context);
+/// @brief A watch provider's: no watch is left for a path it took; it can stop watching what the stream is made of.
+/// Called on the thread that unwatches, with no lock of MRF's held.
+using MRF_WatchProviderUnwatchFn = void (*)(const char* path,
+                                            void* context);
+/// @brief Thread-safe: a plugin that serves paths with streams of its own (a runtime patcher) takes the watches of those
+/// paths: a watch of a path the game reads from a stream whose class is in the plugin's module asks the provider, found
+/// by the module its `watch` is in, instead of polling the loose file, which the game does not read. One provider per
+/// module. False for a null `watch` or a module that has one.
+using MRF_RegisterWatchProviderFn = bool (*)(MRF_WatchProviderWatchFn watch,
+                                             MRF_WatchProviderUnwatchFn unwatch,
+                                             void* context);
+/// @brief Thread-safe: unregisters the provider. The watches it took end, without its `unwatch`. False when it was not
+/// registered.
+using MRF_UnregisterWatchProviderFn = bool (*)(MRF_WatchProviderWatchFn watch,
+                                               void* context);
+/// @brief Thread-safe: the stream of the path has new bytes (a provider registered them): reloads what watches the path,
+/// as a watched loose file's change does, and reports it to the done callbacks. False when nothing watches the path.
+using MRF_NotifyStreamChangedFn = bool (*)(const char* path);
+
+/// @brief Called on MRF's watcher thread when a file MRF_WatchFile watches changed, with the path spelled as MRF
+/// keeps it: lowercase, backslashes, relative to Data.
+using MRF_FileChangedFn = void (*)(const char* path,
+                                   void* context);
+/// @brief Thread-safe: calls back each time the file under Data changes (written, replaced, created or removed), once
+/// it stopped changing, as a watch polls it; nothing is reloaded. For a provider watching what its streams are made of,
+/// meshes or textures alike. The file need not exist; read through the file system the game sees (a mod manager's
+/// virtual one). False for a null callback or an empty path; true again, changing nothing, for one watching already.
+using MRF_WatchFileFn = bool (*)(const char* path,
+                                 MRF_FileChangedFn callback,
+                                 void* context);
+/// @brief Thread-safe: stops that callback for the file. False when it was not watching it.
+using MRF_UnwatchFileFn = bool (*)(const char* path,
+                                   MRF_FileChangedFn callback,
+                                   void* context);
 }
 // NOLINTEND(readability-identifier-naming)

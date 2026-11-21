@@ -24,6 +24,11 @@ Look them up with `GetProcAddress` on `MeshReloadFramework.dll`; the types are i
 | `bool MRF_UnwatchReference(std::uint32_t refFormID)` | Stops watching for the reference. False when it was not watched. | Any |
 | `bool MRF_WatchBase(std::uint32_t baseFormID)` | Reloads what comes from the form, as `MRF_ReloadBase`, each time a loose file of the models that reload covers now changes. False when the game reads none of them loose. | Main |
 | `bool MRF_UnwatchBase(std::uint32_t baseFormID)` | Stops watching for the form. False when it was not watched. | Any |
+| `bool MRF_RegisterWatchProvider(watch, unwatch, context)` | For a plugin that serves meshes with streams of its own (a runtime patcher): takes the watches of the paths the game reads from its streams (below). False for a null `watch` or a module that has a provider. | Any |
+| `bool MRF_UnregisterWatchProvider(watch, context)` | Unregisters the provider; the watches it took end. False when it was not registered. | Any |
+| `bool MRF_NotifyStreamChanged(const char* path)` | For a provider: the stream of the path has new bytes. Reloads what watches the path, as a watched loose file's change does. False when nothing watches it. | Any |
+| `bool MRF_WatchFile(const char* path, callback, context)` | Not a reload: calls back on the watcher's thread each time a file under `Data` changes (written, replaced, created or removed), once it stopped changing. The file need not exist. For a provider watching what its streams are made of. | Any |
+| `bool MRF_UnwatchFile(const char* path, callback, context)` | Stops that callback. False when it was not watching the file. | Any |
 
 The reload calls only queue the request. It runs on the main thread at the next frame, and requests that arrive
 meanwhile join the same pass. They return false while no data is loaded.
@@ -43,9 +48,19 @@ game resolves them: a mod manager's virtual file system (MO2's) gives the winnin
 they are those of the models it shows when the watch begins. The game loads only the loose files it had when it
 started, so those are the ones a watch is for: a file made later is not loaded until the game restarts. A file the game
 reads from somewhere else is not watched: an archive's (which outranks a loose file the game did not have at startup)
-or a stream a plugin registered. A thread checks each watched file's time and size twice a second, and once a change
-held for a check (the tool writing it is done) requests the reload. Removing the file counts as a change. Watching what
-is watched again returns true and changes nothing.
+or a stream a plugin registered, unless that plugin is a watch provider. A thread checks each watched file's time and
+size twice a second, and once a change held for a check (the tool writing it is done) requests the reload. Removing the
+file counts as a change. Watching what is watched again returns true and changes nothing.
+
+A plugin that serves meshes with streams of its own, as a runtime patcher such as PGLite does, outranks the loose files
+they are made of, so watching those files would reload nothing: the game reads the plugin's stream, which only the
+plugin rebuilds. It can register as a watch provider instead. A watch of a path the game reads from one of its streams
+(MRF tells whose by the module the stream's class is in, the module the provider's `watch` is in) then asks the
+provider's `watch`, which returns true when the provider watches what the stream is made of, with `MRF_WatchFile` or
+otherwise. When that changes, the provider rebuilds the stream, registers it again, and calls `MRF_NotifyStreamChanged`:
+MRF reloads what watches the path, the mesh, only a reference or a base, as for a loose file, and reports it to the done
+callbacks and as mod events. Once no watch is left for the path, MRF calls the provider's `unwatch`. A provider that
+declines, or a plugin that is none, leaves the watch refused, and the console says which plugin's stream it is.
 
 ```cpp
 #include "MeshReloadFramework.h"
@@ -110,7 +125,7 @@ without it.
 | Command | Does |
 | --- | --- |
 | `mrf reload <target>` | Reloads it: everything that shows the mesh, the reference, or what comes from the base, as `MRF_ReloadMesh`, `MRF_ReloadReference` and `MRF_ReloadBase`. Says so and reloads nothing when no file is at a path, loose or in an archive (a typo). |
-| `mrf watch <target>` | Reloads it that way each time a loose file of its meshes changes, as `MRF_WatchMesh`, `MRF_WatchReference` and `MRF_WatchBase`. Says the watch is unsupported when the game reads none of its meshes from a loose file, and why for each: no file, only an archive's, an archive's that outranks a loose file the game did not have at startup, or a stream a plugin registered, named by its DLL (a runtime patcher such as PGLite serves its meshes so). |
+| `mrf watch <target>` | Reloads it that way each time a loose file of its meshes changes, or the stream of a watch provider that serves one, as `MRF_WatchMesh`, `MRF_WatchReference` and `MRF_WatchBase`. Says the watch is unsupported when the game reads none of its meshes from a loose file, and why for each: no file, only an archive's, an archive's that outranks a loose file the game did not have at startup, or a stream a plugin registered, named by its DLL (a runtime patcher such as PGLite serves its meshes so). |
 | `mrf unwatch <target>` | Stops that watch. |
 | `mrf unwatchall` | Stops every watch, the ones other plugins and scripts made too. |
 | `mrf reload` | Reloads the selected reference. |

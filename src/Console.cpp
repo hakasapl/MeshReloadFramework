@@ -206,10 +206,17 @@ namespace {
         if (std::ranges::find(s_watched, target) == s_watched.end()) {
             s_watched.push_back(target);
         }
-        print(target.kind == Target::Kind::MESH
-                  ? std::format("mrf: watching Data\\{}; mrf unwatch {} stops", target.path, target.path)
-                  : std::format("mrf: watching {} through {} loose file{}", Watch::describe(target), files,
-                                files == 1 ? "" : "s"));
+        if (target.kind != Target::Kind::MESH) {
+            print(std::format("mrf: watching {} through {} of its meshes", Watch::describe(target), files));
+            return;
+        }
+        const auto source = Paths::sourceOf(target.path);
+        print(source.kind == Paths::Source::Kind::PLUGIN
+                  ? std::format("mrf: watching {} through the stream {} registered, which watches what it is made "
+                                "of; mrf unwatch {} stops",
+                                target.path, source.module.empty() ? std::string("a plugin") : source.module,
+                                target.path)
+                  : std::format("mrf: watching Data\\{}; mrf unwatch {} stops", target.path, target.path));
     }
 
     void unwatchTarget(const Target& target)

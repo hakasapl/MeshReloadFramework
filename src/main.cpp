@@ -112,6 +112,38 @@ __declspec(dllexport) auto MRF_UnwatchBase(std::uint32_t baseFormID) -> bool
 {
     return MRF::Watch::unwatch({.kind = MRF::Watch::Target::Kind::BASE, .formID = baseFormID});
 }
+
+__declspec(dllexport) auto MRF_RegisterWatchProvider(MRF_WatchProviderWatchFn watch,
+                                                     MRF_WatchProviderUnwatchFn unwatch,
+                                                     void* context) -> bool
+{
+    return MRF::Watch::addProvider(watch, unwatch, context);
+}
+
+__declspec(dllexport) auto MRF_UnregisterWatchProvider(MRF_WatchProviderWatchFn watch,
+                                                       void* context) -> bool
+{
+    return MRF::Watch::removeProvider(watch, context);
+}
+
+__declspec(dllexport) auto MRF_NotifyStreamChanged(const char* path) -> bool
+{
+    return (path != nullptr) && MRF::Watch::notifyChanged(path);
+}
+
+__declspec(dllexport) auto MRF_WatchFile(const char* path,
+                                         MRF_FileChangedFn callback,
+                                         void* context) -> bool
+{
+    return (path != nullptr) && MRF::Watch::listen(path, callback, context);
+}
+
+__declspec(dllexport) auto MRF_UnwatchFile(const char* path,
+                                           MRF_FileChangedFn callback,
+                                           void* context) -> bool
+{
+    return (path != nullptr) && MRF::Watch::unlisten(path, callback, context);
+}
 }
 // NOLINTEND(readability-identifier-naming)
 

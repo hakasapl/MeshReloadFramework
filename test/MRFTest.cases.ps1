@@ -908,11 +908,124 @@ $MRFCases = @(
                 $expected = @(
                     "^$([regex]::Escape("mrf: watching $path is unsupported: it is only in an archive, not a loose file"))$",
                     "^$([regex]::Escape("mrf: watching the reference $($subject.Id) is unsupported, as the game reads none of its meshes from a loose file: ")).*$([regex]::Escape("${path}: it is only in an archive, not a loose file"))",
-                    "^$([regex]::Escape("mrf: watching $path is unsupported: the game reads it from a stream MRFTest.dll registered"))$"
+                    "^$([regex]::Escape("mrf: watching $path is unsupported: the game reads it from a stream MRFTest.dll registered, which declined to watch it"))$"
                 )
                 $missing = @($expected | Where-Object { $pattern = $_; -not @($printed | Where-Object { $_ -match $pattern }).Count })
                 if ($missing.Count) { return New-MRFResult fail "missing $($missing.Count) of the 3 messages -- printed: $($printed -join ' | ')" }
                 New-MRFResult pass ($printed -join "; ")
+            }
+        }
+    }
+    @{ Name = "watch-provider"; Row = "MRF_RegisterWatchProvider"; Covers = @("MRF_NotifyStreamChanged", "MRF_UnregisterWatchProvider"); Scene = "Town"; Test = {
+            # A path the game reads from a plugin's stream is watched through that plugin when it takes the watch. The
+            # test plugin serves a static's mesh as a runtime patcher would, takes its watch, and says when the stream
+            # changed; MRF reloads what watches the path. Declined, or with the provider gone, the watch is refused.
+            $subject = Find-MRFReference -Filter "STAT" -Exclude "marker|fx|water|\.bto$" -First 40 | Where-Object {
+                (Get-MRFProbe "loose $($_.Path)") -match " none$" -and (Get-MRFProbe "served $($_.Path)") -match " no$"
+            } | Select-Object -First 1
+            if (-not $subject) { return New-MRFResult skip "no static nearby without a loose file whose mesh was not served" }
+            $path = $subject.Path
+            $probe = "find $($subject.Id)|icemesh"
+            $shows = { param($text) $text -match "(3rd|1st) [1-9]" }
+            $replacement = Get-MRFReplacement
+            try {
+                Invoke-MRF -Command "serve $path|$path" | Out-Null
+                $declined = Invoke-MRF -Command "watch $path"
+                if ($declined -notmatch "MRF_WatchMesh\(.+\) = false") { return New-MRFResult fail "the provider declined, but the watch was taken: $declined" }
+                $taken = Invoke-MRF -Command @("provide $path", "watch $path")
+                if ($taken -notmatch "MRF_WatchMesh\(.+\) = true") { return New-MRFResult fail "the provider took the watch, but it returned: $taken" }
+                if (-not (Test-MRFLine (Get-MRFProbe "provided") $path)) { return New-MRFResult fail "the provider was not asked to watch $path" }
+
+                Invoke-MRF -Command @("donereset", "servechange $path|$replacement") | Out-Null
+                if (-not (Wait-MRFProbe -Probe $probe -Until $shows -TimeoutSeconds 8)) { return New-MRFResult fail "the stream changed, but $($subject.Id) did not reload" }
+                if (-not (Wait-MRFProbe -Probe "done" -Until { param($text) Test-MRFLine $text "path $path" } -TimeoutSeconds 4)) { return New-MRFResult fail "the reload was not reported done" }
+                Invoke-MRF -Command "servechange $path|$path" | Out-Null
+                if (-not (Wait-MRFProbe -Probe $probe -Until { param($text) -not (& $shows $text) } -TimeoutSeconds 8)) { return New-MRFResult fail "the stream changed back, but $($subject.Id) did not reload" }
+
+                $unwatched = Invoke-MRF -Command "unwatch $path"
+                if ($unwatched -notmatch "= true") { return New-MRFResult fail "unwatching returned: $unwatched" }
+                if (Test-MRFLine (Get-MRFProbe "provided") $path) { return New-MRFResult fail "unwatched, the provider was not told" }
+                $quiet = Invoke-MRF -Command "servechange $path|$replacement"
+                if ($quiet -notmatch "MRF_NotifyStreamChanged\(.+\) = false") { return New-MRFResult fail "a change of an unwatched stream returned: $quiet" }
+                Start-Sleep -Seconds 2
+                if (& $shows (Get-MRFProbe $probe)) { return New-MRFResult fail "$($subject.Id) reloaded after the watch ended" }
+
+                $stopped = Invoke-MRF -Command @("servechange $path|$path", "providerstop", "providerstop", "watch $path")
+                if ($stopped -notmatch "Provider = true[\s\S]*Provider = false[\s\S]*MRF_WatchMesh\(.+\) = false") { return New-MRFResult fail "unregistering twice, then watching: $stopped" }
+                $started = Invoke-MRF -Command @("providerstart", "providerstart")
+                if ($started -notmatch "= true[\s\S]*= false") { return New-MRFResult fail "registering twice: $started" }
+                New-MRFResult pass "$($subject.Id) reloaded on each change of the stream the provider took the watch of, not after; declined and unregistered, no watch"
+            } finally {
+                Invoke-MRF -Command @("unprovide $path", "unwatch $path", "providerstart", "servechange $path|$path", "mesh $path") | Out-Null
+                Wait-MRFProbe -Probe $probe -Until { param($text) -not (& $shows $text) } | Out-Null
+            }
+        }
+    }
+    @{ Name = "console-watch-provided"; Row = "mrf watch <target>"; Covers = @("mrf unwatch <target>"); Scene = "Town"; Test = {
+            # The console watches a path a plugin's stream serves through that plugin, and says so.
+            $subject = Find-MRFReference -Filter "STAT" -Exclude "marker|fx|water|\.bto$" -First 40 | Where-Object {
+                (Get-MRFProbe "loose $($_.Path)") -match " none$" -and (Get-MRFProbe "served $($_.Path)") -match " no$"
+            } | Select-Object -First 1
+            if (-not $subject) { return New-MRFResult skip "no static nearby without a loose file whose mesh was not served" }
+            $path = $subject.Path
+            $probe = "find $($subject.Id)|icemesh"
+            $shows = { param($text) $text -match "(3rd|1st) [1-9]" }
+            try {
+                Invoke-MRFConsole {
+                    Invoke-MRF -Command @("serve $path|$path", "provide $path") | Out-Null
+                    $logStart = Get-MRFLogCount
+                    Invoke-MRF -Command "consoletype mrf watch $path" | Out-Null
+                    Start-Sleep -Milliseconds 500
+                    $printed = @(Get-MRFConsoleLines -After $logStart)
+                    $watching = "mrf: watching $path through the stream MRFTest.dll registered, which watches what it is made of; mrf unwatch $path stops"
+                    if ($printed -notcontains $watching) { return New-MRFResult fail "not printed: $watching -- printed: $($printed -join ' | ')" }
+                    Invoke-MRF -Command "servechange $path|$(Get-MRFReplacement)" | Out-Null
+                    if (-not (Wait-MRFProbe -Probe $probe -Until $shows -TimeoutSeconds 8)) { return New-MRFResult fail "the stream changed, but $($subject.Id) did not reload" }
+                    Start-Sleep -Milliseconds 500
+                    $printed = @(Get-MRFConsoleLines -After $logStart)
+                    if ($printed -notcontains "mrf: reloaded $path after its file changed") { return New-MRFResult fail "the reload was not printed: $($printed -join ' | ')" }
+                    $logStart = Get-MRFLogCount
+                    Invoke-MRF -Command "consoletype mrf unwatch $path" | Out-Null
+                    Start-Sleep -Milliseconds 500
+                    if ((Get-MRFConsoleLines -After $logStart) -notcontains "mrf: no longer watching $path") { return New-MRFResult fail "the unwatch was not printed" }
+                    New-MRFResult pass $watching
+                }
+            } finally {
+                Invoke-MRF -Command @("unprovide $path", "unwatch $path", "servechange $path|$path", "mesh $path") | Out-Null
+                Wait-MRFProbe -Probe $probe -Until { param($text) -not (& $shows $text) } | Out-Null
+            }
+        }
+    }
+    @{ Name = "watch-file"; Row = "MRF_WatchFile"; Covers = @("MRF_UnwatchFile"); Scene = "Town"; Test = {
+            # A file's changes reach its callback, its creation, a write and its removal alike, and reload nothing. The
+            # file need not exist, nor have been there at startup: the callback reads the disk, not the game's index.
+            $path = "meshes\mrftest\listen.nif"
+            if ((Get-MRFProbe "loose $path") -match "exists$") { return New-MRFResult skip "a file is at $path" }
+            $subject = Find-MRFReference -Filter "STAT" -Exclude "marker|fx|water|\.bto$" | Select-Object -First 1
+            if (-not $subject) { return New-MRFResult skip "no static nearby to copy a mesh from" }
+            $folder = (Get-MRFConfig).CommandFolder
+            $first = Join-Path $folder "listen-first.nif"
+            $second = Join-Path $folder "listen-second.nif"
+            $countOf = { @((Get-MRFProbe "changes") -split "`n" | Where-Object { $_.Trim() -eq $path }).Count }
+            try {
+                Invoke-MRF -Command @("dump $($subject.Path)|$first", "dump $(Get-MRFReplacement)|$second", "changesreset", "donereset") | Out-Null
+                $listening = Invoke-MRF -Command @("listen $path", "listen $path")
+                if ($listening -notmatch "= true[\s\S]*= true") { return New-MRFResult fail "listening twice: $listening" }
+                foreach ($step in @(@("writeloose $path|$first", 1, "created"), @("writeloose $path|$second", 2, "written"), @("removeloose $path", 3, "removed"))) {
+                    Invoke-MRF -Command $step[0] | Out-Null
+                    $deadline = (Get-Date).AddSeconds(5)
+                    while ((& $countOf) -lt $step[1] -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+                    if ((& $countOf) -ne $step[1]) { return New-MRFResult fail "the file was $($step[2]), but the callback had $(& $countOf) changes, not $($step[1])" }
+                }
+                if (Test-MRFLine (Get-MRFProbe "done") "path $path") { return New-MRFResult fail "a change of a listened file reloaded" }
+                $stopped = Invoke-MRF -Command @("unlisten $path", "unlisten $path")
+                if ($stopped -notmatch "= true[\s\S]*= false") { return New-MRFResult fail "unlistening twice: $stopped" }
+                Invoke-MRF -Command @("changesreset", "writeloose $path|$first") | Out-Null
+                Start-Sleep -Seconds 2
+                if ((& $countOf) -ne 0) { return New-MRFResult fail "the callback was called after MRF_UnwatchFile" }
+                New-MRFResult pass "the callback had the file's creation, write and removal, and nothing after MRF_UnwatchFile"
+            } finally {
+                Invoke-MRF -Command @("unlisten $path", "removeloose $path") | Out-Null
             }
         }
     }

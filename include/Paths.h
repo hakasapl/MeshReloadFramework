@@ -36,7 +36,12 @@ struct Source {
     Kind kind = Kind::NONE;
     /// @brief For PLUGIN, the file name of the module the stream's class is in ("PGLite.dll"); empty when unknown.
     std::string module;
+    /// @brief For PLUGIN, that module's base address, 0 when unknown: a watch provider's callbacks are in it too.
+    std::uintptr_t moduleBase = 0;
 };
+
+/// @brief The base address of the module the address is in, 0 for none.
+[[nodiscard]] auto moduleBaseOf(const void* address) -> std::uintptr_t;
 
 /// @brief Where the game reads the path from, resolved without opening it.
 [[nodiscard]] auto sourceOf(const std::string& path) -> Source;

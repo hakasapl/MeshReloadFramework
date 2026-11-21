@@ -134,14 +134,13 @@ auto sourceOf(const std::string& path) -> Source
         return {.kind = Source::Kind::LOOSE};
     }
 
-    Source plugin {.kind = Source::Kind::PLUGIN};
-    REX::W32::MEMORY_BASIC_INFORMATION memory {};
-    if (REX::W32::VirtualQuery(reinterpret_cast<const void*>(vtable), &memory, sizeof(memory)) != 0
-        && memory.allocationBase != nullptr) {
+    Source plugin {.kind = Source::Kind::PLUGIN, .moduleBase = moduleBaseOf(reinterpret_cast<const void*>(vtable))};
+    if (plugin.moduleBase != 0) {
         constexpr std::size_t CAPACITY = 32768; // The longest path Windows takes.
         std::wstring file(CAPACITY, L'\0');
-        file.resize(REX::W32::GetModuleFileNameW(static_cast<REX::W32::HMODULE>(memory.allocationBase), file.data(),
-                                                 static_cast<std::uint32_t>(file.size())));
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): a module's handle is its base address.
+        auto* const handle = reinterpret_cast<REX::W32::HMODULE>(plugin.moduleBase);
+        file.resize(REX::W32::GetModuleFileNameW(handle, file.data(), static_cast<std::uint32_t>(file.size())));
         try {
             plugin.module = std::filesystem::path(file).filename().string();
         } catch (const std::exception&) {
@@ -149,6 +148,15 @@ auto sourceOf(const std::string& path) -> Source
         }
     }
     return plugin;
+}
+
+auto moduleBaseOf(const void* address) -> std::uintptr_t
+{
+    REX::W32::MEMORY_BASIC_INFORMATION memory {};
+    if (REX::W32::VirtualQuery(address, &memory, sizeof(memory)) == 0) {
+        return 0;
+    }
+    return reinterpret_cast<std::uintptr_t>(memory.allocationBase);
 }
 
 auto readsLooseFile(const std::string& path) -> bool
