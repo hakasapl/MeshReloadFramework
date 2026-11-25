@@ -1,5 +1,6 @@
-# PowerShell side of the MeshReloadFramework in-game tests: drives the MRFTest plugin through its command file, sets an
-# MO2 instance up for a run and restores it, and holds the helpers the cases share. See test/README.md.
+# PowerShell side of the MeshReloadFramework in-game tests: sets an MO2 instance up for a run and restores it, starts and
+# stops the game, talks to the MRFTest plugin through its command file, and checks the cases (test/plugin/Cases.cpp)
+# against the README. The cases themselves are in the plugin. See test/README.md.
 
 Set-StrictMode -Version Latest
 
@@ -22,7 +23,7 @@ function Import-MRFConfig {
         Executable     = "SKSE"                     # The MO2 executable entry that starts the game through SKSE.
         FrameworkMod   = "MeshReloadFramework"      # The mod folder that holds the framework under test.
         TestMod        = "MRFTest"                  # A mod folder the run creates for the test plugin and removes.
-        Save           = ""                         # The save to load, by file name without extension.
+        Save           = "MRFTest"                  # The save to load, by file name without extension (test\save's).
         BuildDir       = (Join-Path (Split-Path $PSScriptRoot -Parent) "buildRel")
         GameProcess    = "SkyrimSE"
         GameFolderName = "Skyrim Special Edition"   # Under Documents\My Games (GOG: "Skyrim Special Edition GOG").
@@ -127,104 +128,18 @@ function Get-MRFLogLines {
     return @(Get-Content $log | Select-Object -Skip $After)
 }
 
-# ------------------------------------------------------------------------------------------------------------ input
-
-if (-not ("MRFInput" -as [type])) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class MRFInput {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
-    [StructLayout(LayoutKind.Sequential)]
-    public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
-    [StructLayout(LayoutKind.Explicit)]
-    public struct UNION { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(24)] public long pad; }
-    [StructLayout(LayoutKind.Sequential)]
-    public struct INPUT { public uint type; public UNION u; }
-    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
-    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-    public static uint Key(ushort scan, bool up) {
-        var input = new INPUT { type = 1 };
-        input.u.ki.wScan = scan;
-        input.u.ki.dwFlags = 0x0008u | (up ? 0x0002u : 0u);
-        return SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT)));
-    }
-    public static uint Mouse(uint flags) {
-        var input = new INPUT { type = 0 };
-        input.u.mi.dwFlags = flags;
-        return SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT)));
-    }
-}
-'@
-}
-
-function Test-MRFGameForeground {
-    $game = Get-Process (Get-MRFConfig).GameProcess -ErrorAction SilentlyContinue
-    if (-not $game) { return $false }
-    $id = [uint32]0
-    [void][MRFInput]::GetWindowThreadProcessId([MRFInput]::GetForegroundWindow(), [ref]$id)
-    return $id -eq $game.Id
-}
-
-function Send-MRFButton {
-    <#
-    .SYNOPSIS
-        Presses a control through the game's own input queue (the test plugin's "button"), which needs no window focus:
-        a press, a hold, then a release. The user event is the control's name, e.g. "Ready Weapon", "Forward" or
-        "Left Attack/Block"; the id is its DirectInput scan code (or the mouse button).
-    #>
-    param(
-        [Parameter(Mandatory)][string]$UserEvent,
-        [Parameter(Mandatory)][int]$Id,
-        [ValidateSet("keyboard", "mouse")][string]$Device = "keyboard",
-        [int]$HoldMilliseconds = 100,
-        [switch]$NoRelease
-    )
-    Invoke-MRF -Command "button $Device|$Id|1|0|$UserEvent" | Out-Null
-    if ($NoRelease) { return }
-    Start-Sleep -Milliseconds $HoldMilliseconds
-    Invoke-MRF -Command "button $Device|$Id|0|$($HoldMilliseconds / 1000)|$UserEvent" | Out-Null
-}
-
-function Show-MRFGame {
-    <#
-    .SYNOPSIS
-        Brings the game window to the front for the cases that need real input; returns whether it is in front.
-        Windows only lets a process take the foreground right after input, so an Alt press precedes the request.
-    #>
-    if (Test-MRFGameForeground) { return $true }
-    $game = Get-Process (Get-MRFConfig).GameProcess -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $game -or $game.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
-    [MRFInput]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-    [MRFInput]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
-    [void][MRFInput]::ShowWindow($game.MainWindowHandle, 9)
-    [void][MRFInput]::SetForegroundWindow($game.MainWindowHandle)
-    Start-Sleep -Milliseconds 500
-    return Test-MRFGameForeground
-}
-
-function Send-MRFKey {
-    <# Presses a key by DirectInput scan code (R = 0x13, W = 0x11), only while the game has the focus. #>
-    param([Parameter(Mandatory)][int]$Scan, [int]$HoldMilliseconds = 80)
-    if (-not (Show-MRFGame)) { throw "Input needs the game window in the foreground" }
-    [void][MRFInput]::Key([uint16]$Scan, $false)
-    Start-Sleep -Milliseconds $HoldMilliseconds
-    [void][MRFInput]::Key([uint16]$Scan, $true)
-}
-
-function Set-MRFMouseButton {
-    param([ValidateSet("Left", "Right")][string]$Button = "Left", [switch]$Up)
-    if (-not $Up -and -not (Show-MRFGame)) { throw "Input needs the game window in the foreground" }
-    $flags = @{ "LeftFalse" = 0x2; "LeftTrue" = 0x4; "RightFalse" = 0x8; "RightTrue" = 0x10 }["$Button$([bool]$Up)"]
-    [void][MRFInput]::Mouse([uint32]$flags)
-}
-
 # ------------------------------------------------------------------------------------------------------------ instance
+
+function Get-MRFSaveFolder {
+    <# Where the game reads its saves: the profile's own folder when MO2 keeps local saves, else the game's. #>
+    $config = Get-MRFConfig
+    $profileFolder = Join-Path $config.Instance "profiles\$($config.Profile)"
+    $settings = Join-Path $profileFolder "settings.ini"
+    if ((Test-Path $settings) -and (Select-String -Path $settings -Pattern "^\s*LocalSaves\s*=\s*true" -Quiet)) {
+        return Join-Path $profileFolder "saves"
+    }
+    return Join-Path ([Environment]::GetFolderPath("MyDocuments")) "My Games\$($config.GameFolderName)\Saves"
+}
 
 function Close-MRFModOrganizer {
     # MO2 writes its lists back when it exits, so they are only edited with it closed.
@@ -240,8 +155,9 @@ function Install-MRFTest {
     .SYNOPSIS
         Backs up the profile and the framework mod's plugin folder, deploys the built framework and test plugin, with
         the framework's Papyrus script in the test mod, and enables both. The test mod also gets the loose mesh the watch
-        cases watch, from the copy an earlier run kept: the game loads only loose files it had at startup. Returns the
-        backup folder for Restore-MRFTest.
+        cases watch, from the copy an earlier run kept: the game loads only loose files it had at startup. The save the
+        run loads goes into the saves folder from test\save, when it is one of the repo's. Returns the backup folder for
+        Restore-MRFTest.
     #>
     $config = Get-MRFConfig
     foreach ($required in "ModOrganizer", "Instance", "Save") {
@@ -282,6 +198,16 @@ function Install-MRFTest {
     }
     if (-not (Test-Path (Join-Path $testMod "meta.ini"))) { Set-Content (Join-Path $testMod "meta.ini") "[General]" }
 
+    # The repo's copy of the save, fresh each run: the game's autosaves rotate the files in the saves folder.
+    $saves = Get-MRFSaveFolder
+    New-Item -ItemType Directory -Force -Path $saves, (Join-Path $backup "saves") | Out-Null
+    foreach ($file in @(Get-ChildItem (Join-Path $PSScriptRoot "save") -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.BaseName -eq $config.Save })) {
+        $target = Join-Path $saves $file.Name
+        if (Test-Path $target) { Copy-Item $target (Join-Path $backup "saves") } else { Add-Content (Join-Path $backup "saves-added.txt") $target }
+        Copy-Item $file.FullName $target -Force
+    }
+
     # The folders the overwrite has: those a case's loose file leaves empty there go at the restore.
     $overwrite = Join-Path $config.Instance "overwrite"
     @(Get-ChildItem $overwrite -Recurse -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) |
@@ -311,6 +237,10 @@ function Restore-MRFTest {
     if ($saved.Count) { $saved | Copy-Item -Destination $frameworkPlugins -Force }
     $testMod = Join-Path $config.Instance "mods\$($config.TestMod)"
     if (Test-Path $testMod) { Remove-Item -LiteralPath $testMod -Recurse -Force }
+    $added = Join-Path $Backup "saves-added.txt"
+    if (Test-Path $added) { Get-Content $added | ForEach-Object { Remove-Item -LiteralPath $_ -ErrorAction SilentlyContinue } }
+    $replaced = @(Get-ChildItem (Join-Path $Backup "saves") -File -ErrorAction SilentlyContinue)
+    if ($replaced.Count) { $replaced | Copy-Item -Destination (Get-MRFSaveFolder) -Force }
     $folders = Join-Path $Backup "overwrite-folders.txt"
     if (Test-Path $folders) {
         $before = @(Get-Content $folders)
@@ -322,8 +252,8 @@ function Restore-MRFTest {
 }
 
 function Start-MRFGame {
-    <# Starts the game through MO2, waits for the data and loads the configured save. #>
-    param([int]$TimeoutSeconds = 300)
+    <# Starts the game through MO2, waits for the data and loads the configured save (-NoLoad: stays at the main menu). #>
+    param([int]$TimeoutSeconds = 300, [switch]$NoLoad)
     $config = Get-MRFConfig
     New-Item -ItemType Directory -Force -Path $config.CommandFolder | Out-Null
     Remove-Item (Join-Path $config.CommandFolder "results.txt") -ErrorAction SilentlyContinue
@@ -331,10 +261,41 @@ function Start-MRFGame {
     Start-Process $config.ModOrganizer -ArgumentList @("-p", "`"$($config.Profile)`"", "`"$shortcut`"")
     if (-not (Wait-MRFMarker -Marker "@dataLoaded" -TimeoutSeconds $TimeoutSeconds)) { throw "The game did not load its data" }
     Start-Sleep -Seconds 4
+    if ($NoLoad) { return }
     $from = (Get-MRFResultsText).Length
     Invoke-MRF -Command "load $($config.Save)" -TimeoutSeconds 30 | Out-Null
     if (-not (Wait-MRFMarker -Marker "@postLoadGame" -From $from -TimeoutSeconds $TimeoutSeconds)) { throw "The save did not load" }
     Start-Sleep -Seconds 5
+}
+
+function New-MRFSave {
+    <#
+    .SYNOPSIS
+        Makes the runs' save and puts it in test\save, in place of the one there: from the main menu (Start-MRFGame
+        -NoLoad), the new game's player goes to the cell's marker (coc) and the game is saved there under the name.
+    #>
+    param([string]$Cell = "WhiterunOrigin", [string]$Name = (Get-MRFConfig).Save, [int]$TimeoutSeconds = 120)
+    Invoke-MRF -Command "console coc $Cell" | Out-Null
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-MRFProbe "state") -notmatch "cell (?!00000000)[0-9A-F]{8} .* 3D True") {
+        if ((Get-Date) -gt $deadline) { throw "The player did not get to $Cell within $TimeoutSeconds s" }
+        Start-Sleep -Seconds 1
+    }
+    Start-Sleep -Seconds 10 # The cell's actors and havok settle.
+    $saves = Get-MRFSaveFolder
+    $since = Get-Date
+    Invoke-MRF -Command "console save $Name" | Out-Null
+    $files = @("$Name.ess", "$Name.skse") | ForEach-Object { Join-Path $saves $_ }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while (@($files | Where-Object { -not (Test-Path $_) -or (Get-Item $_).LastWriteTime -lt $since.AddSeconds(-1) }).Count) {
+        if ((Get-Date) -gt $deadline) { throw "The game did not write $Name within $TimeoutSeconds s" }
+        Start-Sleep -Seconds 1
+    }
+    Start-Sleep -Seconds 2 # Done writing.
+    $repo = Join-Path $PSScriptRoot "save"
+    New-Item -ItemType Directory -Force -Path $repo | Out-Null
+    $files | Copy-Item -Destination $repo -Force
+    return @($files | ForEach-Object { Join-Path $repo (Split-Path $_ -Leaf) })
 }
 
 function Stop-MRFGame {
@@ -346,73 +307,45 @@ function Stop-MRFGame {
     Start-Sleep -Seconds 2
 }
 
-# ------------------------------------------------------------------------------------------------------------ checks
+# ------------------------------------------------------------------------------------------------------------ cases
 
-# The default replacement: a vanilla mesh whose tree is easy to recognize (IceMesh shapes under FrostBarrier01).
-$script:Replacement = "meshes\magic\frostbarrier01.nif"
-
-function Get-MRFReplacement { return $script:Replacement }
-
-function New-MRFResult {
-    <# A case's outcome: pass, fail, skip (nothing to test here; the detail says why) or info (a report, no verdict). #>
-    param([Parameter(Mandatory)][ValidateSet("pass", "fail", "skip", "info")][string]$Status, [string]$Detail = "")
-    return [pscustomobject]@{ Status = $Status; Detail = $Detail }
-}
-
-function ConvertTo-MRFContent {
-    # Probe text without object addresses and in no particular order, to compare what two loads show.
-    param([string]$Text)
-    $lines = ($Text -replace "0x[0-9a-fA-F]+", "" -replace "[0-9a-fA-F]{12,16}", "") -split "`n"
-    return (@($lines | Sort-Object) -join "`n")
-}
-
-function Wait-MRFProbe {
-    <# Repeats a probe until the test passes on its output, and returns the output (or $null on a timeout). #>
-    param(
-        [Parameter(Mandatory)][string]$Probe,
-        [Parameter(Mandatory)][scriptblock]$Until,
-        [double]$TimeoutSeconds = 6
-    )
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    do {
-        $text = Get-MRFProbe $Probe
-        if (& $Until $text) { return $text }
-        Start-Sleep -Milliseconds 400
-    } while ((Get-Date) -lt $deadline)
-    return $null
-}
-
-function Invoke-MRFServe {
+function Get-MRFCases {
     <#
     .SYNOPSIS
-        Serves each path with the source's bytes (a path or "file:" + a local file), or with its own source from
-        -SourceMap, then runs the reload commands.
+        The cases the plugin runs, in order, as test/plugin/Cases.cpp lists them: Name, Row, Scene, Covers. Needs no game.
     #>
-    param([Parameter(Mandatory)][string[]]$Path, [string]$Source = $script:Replacement, [string[]]$Reload = @(), [hashtable]$SourceMap = @{})
-    $lines = foreach ($each in $Path) {
-        $from = if ($SourceMap.ContainsKey($each)) { $SourceMap[$each] } else { $Source }
-        if ($from.StartsWith("file:")) { "servefile $each|$($from.Substring(5))" } else { "serve $each|$from" }
-    }
-    $reloads = if ($Reload.Count) { $Reload } else { @($Path | ForEach-Object { "mesh $_" }) }
-    $text = Invoke-MRF -Command (@($lines) + $reloads)
-    if ($text -match "cannot read") { throw "Serving failed: $text" }
-    return $text
+    param([string]$Path = (Join-Path $PSScriptRoot "plugin\Cases.cpp"))
+    $unescape = { param($text) $text -replace '\\(.)', '$1' }
+    $literal = '"((?:[^"\\]|\\.)*)"'
+    return @(Get-Content $Path -Encoding UTF8 | ForEach-Object {
+            if ($_ -match "^\s*\{$literal, $literal, $literal, \{(.*?)\}, \w+\},\s*$") {
+                $name = & $unescape $Matches[1]
+                $row = & $unescape $Matches[2]
+                $scene = & $unescape $Matches[3]
+                $covers = @([regex]::Matches($Matches[4], $literal) | ForEach-Object { & $unescape $_.Groups[1].Value })
+                [pscustomobject]@{ Name = $name; Row = $row; Scene = $scene; Covers = $covers }
+            }
+        })
 }
 
-function Invoke-MRFRestore {
-    param([Parameter(Mandatory)][string[]]$Path, [string[]]$Reload = @())
-    $reloads = if ($Reload.Count) { $Reload } else { @($Path | ForEach-Object { "mesh $_" }) }
-    return Invoke-MRF -Command (@($Path | ForEach-Object { "restore $_" }) + $reloads)
+function ConvertFrom-MRFCaseLine {
+    <# A result line of MRFTest\cases.txt ("@case" and tab-separated fields, the detail escaped) as an object. #>
+    param([Parameter(Mandatory)][string]$Line)
+    $fields = $Line -split "`t", 7
+    if ($fields.Count -lt 7 -or $fields[0] -ne "@case") { return $null }
+    $detail = [regex]::Replace($fields[6], '\\(.)', { param($m) switch ($m.Groups[1].Value) { "n" { "`n" } "t" { "`t" } default { $m.Groups[1].Value } } })
+    return [pscustomobject]@{ Name = $fields[1]; Row = $fields[2]; Scene = $fields[3]; Status = $fields[4]; Seconds = [int]$fields[5]; Detail = $detail }
 }
 
 function Get-MRFCoverage {
     <#
     .SYNOPSIS
-        Checks the cases against README.md: every row of the reload matrix needs a case whose Row it starts with, and
+        Checks the cases (Get-MRFCases) against README.md: every row of the reload matrix needs a case whose Row it starts with, and
         every export, Papyrus function, mod event and console command the README's tables list (the first cell of a row
         under Exports, Papyrus and Console) needs a case whose Row or Covers names it. Every case's Row, and each name in
         its Covers, has to start a matrix row, name an export, a function of the Papyrus script, a mod event or a form of
-        the console command, be "(audit)" or be "Not in the table: <item>" for an item the notes under the matrix name.
+        the console command, be "(audit)" or be "Not in the table: <item>" for an item the notes of the matrix's section
+        name (its text outside the table).
         Needs no game.
     #>
     param(
@@ -425,8 +358,9 @@ function Get-MRFCoverage {
     # MRF_ReloadMesh, MeshReloadFramework.MRF_ReloadMesh (case-sensitive: not MeshReloadFramework.dll), and the console
     # command's forms in backticks: `mrf`, `mrf base`, `mrf <path> watch`.
     $exports = @([regex]::Matches($text, 'MRF_\w+|MeshReloadFramework\.[A-Z]\w+|(?<=`)mrf(?: [^`]+)?(?=`)') | ForEach-Object { $_.Value } | Select-Object -Unique)
-    # The notes between the matrix and the next section.
-    $notInTable = if ($text -match '(?s)\r?\n\r?\n(Not in the table.+?)\r?\n## ') { $Matches[1] } else { "" }
+    # The notes: the text of the matrix's section outside the table.
+    $section = if ($text -match '(?s)\n## What is reloaded(.+?)\r?\n## ') { $Matches[1] } else { "" }
+    $notInTable = ($section -split "\r?\n" | Where-Object { $_ -notmatch '^\|' }) -join "`n"
     $startsRow = { param($row) @($rows | Where-Object { $_.StartsWith($row, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0 }
     $uncovered = @($rows | Where-Object {
             $matrixRow = $_
@@ -437,7 +371,7 @@ function Get-MRFCoverage {
         $item = if ($row -like "Not in the table: *") { $row.Substring(18) } else { $null }
         $row -eq "(audit)" -or $row -in $exports -or ($item -and $notInTable.IndexOf($item, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or (& $startsRow $row)
     }
-    $covers = { param($case) if ($case.ContainsKey("Covers")) { @($case.Covers) } else { @() } }
+    $covers = { param($case) @($case.Covers) }
     $unknown = @(foreach ($case in $Cases) {
             foreach ($row in @($case.Row) + (& $covers $case)) {
                 if (-not (& $isKnown $row)) { "$($case.Name): $row" }
@@ -459,131 +393,6 @@ function Get-MRFCoverage {
         Rows = $rows.Count; Cases = $Cases.Count; UncoveredRows = $uncovered; UnknownRows = $unknown
         Api = $api.Count; UncoveredApi = $uncoveredApi
     }
-}
-
-function Test-MRFSwap {
-    <#
-    .SYNOPSIS
-        The common case: serves the paths with the replacement and reloads them; passes when the probe then shows the
-        replacement and, once the original is served and reloaded again, no longer does.
-    .PARAMETER Shows
-        A test on the probe's output that is true while it shows the replacement. The default looks for the
-        replacement's shapes; for "find" probes it is a count above zero.
-    #>
-    param(
-        [Parameter(Mandatory)][string[]]$Path,
-        [Parameter(Mandatory)][string]$Probe,
-        [scriptblock]$Shows = { param($text) $text -match "IceMesh" -or $text -match "(3rd|1st) [1-9]" },
-        [string]$Source = $script:Replacement,
-        [string[]]$Reload = @(),
-        [double]$TimeoutSeconds = 6
-    )
-    $before = Get-MRFProbe $Probe
-    if (& $Shows $before) { return New-MRFResult fail "the probe shows the replacement before the swap: $before" }
-    Invoke-MRFServe -Path $Path -Source $Source -Reload $Reload | Out-Null
-    $after = Wait-MRFProbe -Probe $Probe -Until $Shows -TimeoutSeconds $TimeoutSeconds
-    Invoke-MRFRestore -Path $Path -Reload $Reload | Out-Null
-    $restored = Wait-MRFProbe -Probe $Probe -Until { param($text) -not (& $Shows $text) } -TimeoutSeconds $TimeoutSeconds
-    if (-not $after) { return New-MRFResult fail "the reload did not show the replacement: $(Get-MRFProbe $Probe)" }
-    if (-not $restored) { return New-MRFResult fail "the replacement showed, but reloading the original did not bring it back" }
-    return New-MRFResult pass ($Path -join ", ")
-}
-
-function Test-MRFChange {
-    <#
-    .SYNOPSIS
-        For probes that show content rather than the replacement's names: passes when the probe's content changes
-        after the swap and comes back after the restore. -Pointers compares the addresses instead (LOD blocks).
-    #>
-    param(
-        [Parameter(Mandatory)][string[]]$Path,
-        [Parameter(Mandatory)][string]$Probe,
-        [string]$Source = "",
-        [string[]]$Reload = @(),
-        [switch]$Pointers,
-        [double]$TimeoutSeconds = 6,
-        [hashtable]$SourceMap = @{}
-    )
-    if (-not $Source -and -not $SourceMap.Count) { throw "Test-MRFChange needs -Source or -SourceMap" }
-    $key = if ($Pointers) { { param($text) $text } } else { { param($text) ConvertTo-MRFContent $text } }
-    $before = & $key (Get-MRFProbe $Probe)
-    Invoke-MRFServe -Path $Path -Source $Source -Reload $Reload -SourceMap $SourceMap | Out-Null
-    $after = Wait-MRFProbe -Probe $Probe -Until { param($text) (& $key $text) -ne $before } -TimeoutSeconds $TimeoutSeconds
-    Invoke-MRFRestore -Path $Path -Reload $Reload | Out-Null
-    $restoredTest = if ($Pointers) { { param($text) $text -ne $after } } else { { param($text) (& $key $text) -eq $before } }
-    $restored = Wait-MRFProbe -Probe $Probe -Until $restoredTest -TimeoutSeconds $TimeoutSeconds
-    if (-not $after) { return New-MRFResult fail "the probe did not change: $before" }
-    if (-not $restored) { return New-MRFResult fail "the probe changed, but did not come back after the restore" }
-    return New-MRFResult pass ($Path -join ", ")
-}
-
-function ConvertTo-MRFMeshPath {
-    param([string]$Model)
-    $path = $Model.ToLower().Replace("/", "\")
-    if ($path.StartsWith("data\")) { $path = $path.Substring(5) }
-    if (-not $path.StartsWith("meshes\")) { $path = "meshes\" + $path }
-    return $path
-}
-
-function Find-MRFReference {
-    <#
-    .SYNOPSIS
-        The nearest references with 3D whose base has the form type (four capitals: STAT, MISC...) or whose model path
-        holds the filter, nearest first: Id, Type, Base, Distance, Scale, Path (a meshes\ path).
-    #>
-    param([Parameter(Mandatory)][string]$Filter, [int]$Radius = 4096, [string]$Exclude = "", [int]$First = 1)
-    $isType = $Filter -cmatch "^[A-Z_]{4}$"
-    $rows = Get-MRFProbeLines "nearby $Radius|$Filter" | Where-Object { $_ -match "^\s+[0-9A-F]{8} " }
-    $found = foreach ($row in $rows) {
-        $parts = $row.Trim() -split " ", 6
-        if ($parts.Count -lt 6 -or -not $parts[5]) { continue }
-        if ($isType -and $parts[1] -cne $Filter) { continue }
-        if ($Exclude -and $parts[5] -match $Exclude) { continue }
-        [pscustomobject]@{
-            Id = $parts[0]; Type = $parts[1]; Base = $parts[2]; Distance = [double]$parts[3].Substring(2)
-            Scale = [double]$parts[4].Substring(2); Path = ConvertTo-MRFMeshPath $parts[5]
-        }
-    }
-    return @($found | Sort-Object Distance | Select-Object -First $First)
-}
-
-function Get-MRFPartPaths {
-    <# The biped part models a reference's "probe ref" (or "probe firstperson") lists. #>
-    param([Parameter(Mandatory)][string]$Probe)
-    return @(Get-MRFProbeLines $Probe | ForEach-Object { if ($_ -match "^\s+part (.+?) -> ") { ConvertTo-MRFMeshPath $Matches[1] } } |
-        Select-Object -Unique)
-}
-
-function Get-MRFWeightPaths {
-    <# A weighted model's two files (_0 and _1), or just the path. #>
-    param([Parameter(Mandatory)][string]$Path)
-    if ($Path -match "^(.*)_[01]\.nif$") { return @("$($Matches[1])_0.nif", "$($Matches[1])_1.nif") }
-    return @($Path)
-}
-
-# ------------------------------------------------------------------------------------------------------------ scenes
-
-function Get-MRFPlayerCell {
-    # The player's exterior cell grid coordinates, from its position.
-    $state = Get-MRFProbe "state"
-    if ($state -notmatch "pos (-?\d+) (-?\d+) (-?\d+)") { return $null }
-    return [pscustomobject]@{
-        X = [math]::Floor([double]$Matches[1] / 4096); Y = [math]::Floor([double]$Matches[2] / 4096); State = $state
-    }
-}
-
-function Enter-MRFScene {
-    <# Runs a scene's commands and waits until the player stands in a loaded cell with 3D, plus a few seconds. #>
-    param([Parameter(Mandatory)][string[]]$Commands, [int]$SettleSeconds = 8)
-    $before = Get-MRFProbe "state"
-    Invoke-MRF -Command $Commands | Out-Null
-    $deadline = (Get-Date).AddSeconds(120)
-    do {
-        Start-Sleep -Seconds 2
-        $state = Get-MRFProbe "state"
-    } while ((Get-Date) -lt $deadline -and ($state -eq $before -or $state -notmatch "3D True"))
-    Start-Sleep -Seconds $SettleSeconds
-    return $state
 }
 
 Export-ModuleMember -Function *

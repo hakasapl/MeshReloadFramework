@@ -13,8 +13,10 @@
     FrameworkMod = "MeshReloadFramework"
     TestMod      = "MRFTest"
 
-    # A save in a town (the cases were written in Whiterun's market), by file name without extension.
-    Save         = "<save name>"
+    # The save the run loads, by file name without extension. Left out: MRFTest, the repo's (test\save, made at
+    # WhiterunOrigin by New-MRFSave), which the run copies into the saves folder each time. Another save has to be in a
+    # town (the cases were written in Whiterun's market) and stay in the saves folder.
+    # Save       = "MRFTest"
 
     # GOG installs keep their saves and logs under "Skyrim Special Edition GOG".
     # GameFolderName = "Skyrim Special Edition"

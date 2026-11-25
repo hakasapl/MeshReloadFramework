@@ -3,6 +3,7 @@
 #include "ActorReload.h"
 
 #include "Engine.h"
+#include "Frame.h"
 #include "Paths.h"
 
 #include <algorithm>
@@ -570,8 +571,9 @@ namespace {
     /// @brief Before a living actor's 3D is unloaded for a new skeleton: stores its animation graphs' state as a save
     /// does (TESObjectREFR::SaveAnimation, 1.7.99 0x1402FC3E0) in ExtraSavedAnimation, which Load3D restores and
     /// removes (0x14016FEC0), so the actor goes on from where it was, as after a save load. A dead actor gets nothing:
-    /// the skeleton step builds its new ragdoll from the new skeleton's pose, and the ragdoll data a save keeps would
-    /// not help (it stores the bones' locals, which a ragdoll driven by havok leaves at that pose, 0x14024BDD0).
+    /// TES's attach applies the havok state the unload saves to its new ragdoll (restore()), and the ragdoll data a save
+    /// keeps would not help (it stores the bones' locals, which a ragdoll driven by havok leaves at that pose,
+    /// 0x14024BDD0).
     void keepPose(RE::Actor& actor)
     {
         static const REL::Relocation<void (*)(void**, RE::TESObjectREFR*)> saveAnimation {
@@ -587,6 +589,170 @@ namespace {
         if (animation != nullptr) {
             setSavedAnimation(&actor.extraList, &animation);
         }
+    }
+
+    /// @brief Whether an actor is sitting down, standing up, lying down or getting up.
+    auto isChangingSitState(const RE::Actor& actor) -> bool
+    {
+        using State = RE::SIT_SLEEP_STATE;
+        const auto state = actor.AsActorState()->GetSitSleepState();
+        return state != State::kNormal && state != State::kIsSitting && state != State::kIsSleeping;
+    }
+
+    /// @brief Whether a mount or dismount is under way with the actor as the rider or the mount. Its paired animation
+    /// ends with the PairedStop event, which seats the rider (1.7.99 0x1407CE090): a graph built again meanwhile is no
+    /// partner of it, and the rider would wait for the event for good.
+    auto isMountChanging(RE::Actor& actor) -> bool
+    {
+        RE::NiPointer<RE::Actor> other;
+        if (actor.GetMountedBy(other) && other && isChangingSitState(*other)) {
+            return true;
+        }
+        other.reset();
+        return isChangingSitState(actor) && actor.GetMount(other) && other;
+    }
+
+    using GraphLink = ActorReload::Pending::GraphLink;
+    using ManagerPtr = RE::BSTSmartPointer<RE::BSAnimationGraphManager>;
+    constexpr unsigned GRAPH_LINK_RETRY_FRAMES = 120; // While a skeleton step waits for the model loader.
+
+    auto managerOf(RE::TESObjectREFR& reference) -> ManagerPtr
+    {
+        ManagerPtr manager;
+        if (!reference.GetAnimationGraphManager(manager)) {
+            manager.reset();
+        }
+        return manager;
+    }
+
+    /// @brief The managers a manager follows, with the bound flag the add keeps in the entry's low bit (1.7.99
+    /// 0x140BC18B0). The entries are tagged pointers: they are read, never copied as smart pointers.
+    auto followedManagers(const RE::BSAnimationGraphManager& manager) -> std::vector<std::pair<RE::BSAnimationGraphManager*, bool>>
+    {
+        std::vector<std::pair<RE::BSAnimationGraphManager*, bool>> followed;
+        for (const auto& entry : manager.subManagers) {
+            const auto raw = reinterpret_cast<std::uintptr_t>(entry.get()); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            if (auto* const pointer = reinterpret_cast<RE::BSAnimationGraphManager*>(raw & ~std::uintptr_t {1})) { // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast, performance-no-int-to-ptr)
+                followed.emplace_back(pointer, (raw & 1U) != 0);
+            }
+        }
+        return followed;
+    }
+
+    /// @brief The reference whose graphs a manager runs, as its graphs name it.
+    auto holderOf(const RE::BSAnimationGraphManager& manager) -> RE::ObjectRefHandle
+    {
+        for (const auto& graph : manager.graphs) {
+            if (graph && graph->holder != nullptr) {
+                return graph->holder->GetHandle();
+            }
+        }
+        return {};
+    }
+
+    /// @brief A link of an actor's graph manager, with both managers held for its undoing.
+    struct LiveLink {
+        ManagerPtr follower;
+        ManagerPtr followed;
+        GraphLink link;
+    };
+
+    /// @brief Before the unload of an actor's 3D, whose release clears its manager's own links: every link of it, to a
+    /// manager it follows (a mount's to its rider's) and from a loaded actor's that follows it.
+    auto graphLinksOf(RE::Actor& actor,
+                      const ManagerPtr& manager) -> std::vector<LiveLink>
+    {
+        std::vector<LiveLink> links;
+        const auto handle = actor.GetHandle();
+        for (const auto& [followed, isBound] : followedManagers(*manager)) {
+            if (const auto holder = holderOf(*followed)) {
+                links.push_back({
+                    .follower = manager,
+                    .followed = ManagerPtr(followed),
+                    .link = {.follower = handle, .followed = holder, .isBound = isBound},
+                });
+            }
+        }
+
+        std::vector<RE::NiPointer<RE::Actor>> others;
+        if (auto* const player = RE::PlayerCharacter::GetSingleton()) {
+            others.emplace_back(player);
+        }
+        if (auto* const processLists = RE::ProcessLists::GetSingleton()) {
+            for (const auto& other : processLists->highActorHandles) {
+                if (auto pointer = other.get()) {
+                    others.push_back(std::move(pointer));
+                }
+            }
+        }
+        for (const auto& other : others) {
+            auto follower = other.get() != &actor ? managerOf(*other) : ManagerPtr();
+            if (!follower) {
+                continue;
+            }
+            for (const auto& [followed, isBound] : followedManagers(*follower)) {
+                if (followed == manager.get()) {
+                    links.push_back({
+                        .follower = follower,
+                        .followed = manager,
+                        .link = {.follower = other->GetHandle(), .followed = handle, .isBound = isBound},
+                    });
+                }
+            }
+        }
+        return links;
+    }
+
+    /// @brief After the unload: what is left of the links is undone as standing up or a dismount undoes one (1.7.99
+    /// 0x140BC0D50, which unbinds the follower's channels from the followed manager), and they are kept to be made
+    /// again. The unload leaves a manager that followed the old one bound to it, and the new one follows nothing.
+    void unlinkGraphs(std::vector<LiveLink>& live,
+                      std::vector<GraphLink>& links)
+    {
+        using RemoveFn = bool (*)(RE::BSAnimationGraphManager*, ManagerPtr*);
+        static const REL::Relocation<RemoveFn> removeDependent {REL::RelocationID(62424, 63366)};
+        for (auto& [follower, followed, link] : live) {
+            std::ignore = removeDependent(follower.get(), &followed);
+            links.push_back(link);
+        }
+    }
+
+    /// @brief Makes the links again between the holders' current managers, as mounting or sitting down makes one (1.7.99
+    /// 0x140BC0C00). Keeps the ones whose holder has no graph yet; drops those whose holder is gone.
+    void relinkGraphs(std::vector<GraphLink>& links)
+    {
+        using AddFn = bool (*)(RE::BSAnimationGraphManager*, ManagerPtr*, bool);
+        static const REL::Relocation<AddFn> addDependent {REL::RelocationID(62422, 63364)};
+        std::erase_if(links, [](const GraphLink& link) -> bool {
+            const auto follower = link.follower.get();
+            const auto followed = link.followed.get();
+            if (!follower || !followed) {
+                return true;
+            }
+            const auto followerManager = managerOf(*follower);
+            auto followedManager = managerOf(*followed);
+            if (!followerManager || !followedManager) {
+                return false;
+            }
+            std::ignore = addDependent(followerManager.get(), &followedManager, link.isBound);
+            return true;
+        });
+    }
+
+    void relinkGraphsLater(std::vector<GraphLink> links,
+                           unsigned attemptsLeft)
+    {
+        if (links.empty()) {
+            return;
+        }
+        if (attemptsLeft == 0U || !Frame::isHooked()) {
+            Logger::info("{} animation graph links were not made again: the actors got no graph", links.size());
+            return;
+        }
+        Frame::addTask([links = std::move(links), attemptsLeft]() mutable -> void {
+            relinkGraphs(links);
+            relinkGraphsLater(std::move(links), attemptsLeft - 1);
+        });
     }
 
 }
@@ -620,9 +786,11 @@ auto ActorReload::readiness(const RE::Actor& actor) -> ActorReload::Readiness
     }
 
     // Update3DModel skips a queued actor; the queued task holds the models it loads. A part or animation object
-    // loading in the background holds the old model and attaches it when it finishes, so the actor waits for it.
+    // loading in the background holds the old model and attaches it when it finishes, so the actor waits for it. A
+    // rider and its mount wait for a mount or dismount to end.
     if (actor.GetReferenceRuntimeData().modelState == QUEUED_MODEL_STATE || isPartLoading(actor)
-        || isAnimationObjectLoading(const_cast<RE::Actor&>(actor).GetHandle().native_handle())) { // NOLINT(cppcoreguidelines-pro-type-const-cast)
+        || isAnimationObjectLoading(const_cast<RE::Actor&>(actor).GetHandle().native_handle()) // NOLINT(cppcoreguidelines-pro-type-const-cast)
+        || isMountChanging(const_cast<RE::Actor&>(actor))) { // NOLINT(cppcoreguidelines-pro-type-const-cast)
         return Readiness::LATER;
     }
 
@@ -697,9 +865,12 @@ auto ActorReload::release(RE::Actor& actor,
             detachHead(actor);
         }
         const RE::NiPointer<RE::NiAVObject> root(actor.Get3D());
+        const auto manager = managerOf(actor);
+        auto graphLinks = manager ? graphLinksOf(actor, manager) : std::vector<LiveLink>();
         keepPose(actor);
         Engine::setReference3D(actor, nullptr);
         if (actor.Get3D() == nullptr) {
+            unlinkGraphs(graphLinks, pending.m_graphLinks);
             if (root && !actor.IsPlayerRef()) {
                 detachFromShadowScene(*root);
             }
@@ -845,6 +1016,8 @@ auto ActorReload::restore(Pending& pending,
     Result result;
     auto actors = std::move(pending.m_actors);
     pending.m_actors.clear();
+    auto graphLinks = std::move(pending.m_graphLinks);
+    pending.m_graphLinks.clear();
 
     const auto sendUpdateEvent = [](RE::Actor* actor) -> void {
         // Tells the plugins that dress the 3D (body morphs, overlays), as CommonLib's Update3DModel does.
@@ -861,14 +1034,29 @@ auto ActorReload::restore(Pending& pending,
             // the cell's attach, then the head. A step left for a later frame (the model loader is busy) keeps its
             // flag; one that ran without loading the 3D gets TES's attach.
             auto* const process = actor->GetActorRuntimeData().currentProcess;
-            if (process != nullptr && process->middleHigh != nullptr) {
-                process->middleHigh->update3DModel.set(RE::RESET_3D_FLAGS::kSkeleton, RE::RESET_3D_FLAGS::kHead);
-                update3DModel(process, actor);
-            }
-            if (actor->Get3D() == nullptr
-                && (process == nullptr || process->middleHigh == nullptr
-                    || !process->middleHigh->update3DModel.any(RE::RESET_3D_FLAGS::kSkeleton))) {
+            const bool hasMiddleHigh = process != nullptr && process->middleHigh != nullptr;
+            if (actor->IsDead()) {
+                // A dead body is loaded and attached by TES as the model loader attaches an enabled one, which adds its
+                // havok at once and applies the havok state the unload saved (ExtraSavedHavokData, 1.7.99 0x1402EE6D0):
+                // it lies where it lay, in the process it had. The skeleton step would pose the new ragdoll from the
+                // new skeleton, which then falls again. The head follows as the skeleton step builds it, or, without
+                // high process data, as the console's mfg builds one.
                 Engine::attachReference3D(*actor);
+                auto* const attached = actor->GetActorRuntimeData().currentProcess;
+                if (actor->Get3D() != nullptr && attached != nullptr && attached->middleHigh != nullptr) {
+                    attached->middleHigh->update3DModel.set(RE::RESET_3D_FLAGS::kHead);
+                    update3DModel(attached, actor);
+                } else if (actor->Get3D() != nullptr) {
+                    rebuildHead(*actor);
+                }
+            } else {
+                if (hasMiddleHigh) {
+                    process->middleHigh->update3DModel.set(RE::RESET_3D_FLAGS::kSkeleton, RE::RESET_3D_FLAGS::kHead);
+                    update3DModel(process, actor);
+                }
+                if (actor->Get3D() == nullptr && (!hasMiddleHigh || !process->middleHigh->update3DModel.any(RE::RESET_3D_FLAGS::kSkeleton))) {
+                    Engine::attachReference3D(*actor);
+                }
             }
             sendUpdateEvent(actor);
             result.actors++;
@@ -927,6 +1115,9 @@ auto ActorReload::restore(Pending& pending,
         }
     }
 
+    // Once every actor of the pass has its new graph: a rider and its mount may both have been rebuilt.
+    relinkGraphs(graphLinks);
+    relinkGraphsLater(std::move(graphLinks), GRAPH_LINK_RETRY_FRAMES);
     return result;
 }
 

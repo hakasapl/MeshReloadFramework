@@ -114,14 +114,18 @@ public:
     static auto releaseTransient(RE::TESObjectREFR& reference,
                                  const std::unordered_set<std::string>& paths) -> bool;
 
-    /// @brief Preloads that hold models for the whole session: TES's always-loaded addon nodes and default particles, and
-    /// actors' beast-form preloads.
+    /// @brief Preloads that hold models for the whole session: TES's always-loaded addon nodes, default particles and
+    /// body part data models, and actors' beast-form preloads.
     struct SessionPreloads {
         bool hasAlwaysLoaded = false;
         bool hasBlood = false;
+        bool hasBodyPartData = false;
         std::vector<RE::NiPointer<RE::Actor>> beastForms;
 
-        [[nodiscard]] auto isEmpty() const -> bool { return !hasAlwaysLoaded && !hasBlood && beastForms.empty(); }
+        [[nodiscard]] auto isEmpty() const -> bool
+        {
+            return !hasAlwaysLoaded && !hasBlood && !hasBodyPartData && beastForms.empty();
+        }
     };
 
     /// @brief Before the purge: lets go of TES's preload of the always-loaded addon nodes (DNAM flag 2, 1.7.99
@@ -129,9 +133,10 @@ public:
     /// (sBloodParticleDefault, sSplashParticles; 0x1401A8650) when one of those is, as loading a save does.
     static auto releaseSessionPreloads(const std::unordered_set<std::string>& paths) -> SessionPreloads;
 
-    /// @brief After a purge that left a changed path loaded: lets go of the actors' beast-form preloads, whose models the
-    /// reload cannot list, as loading a save does.
-    static auto releaseBeastFormPreloads(const std::vector<RE::NiPointer<RE::Actor>>& actors) -> SessionPreloads;
+    /// @brief After a purge that left a changed path loaded: lets go of the preloads whose models the reload cannot list,
+    /// as loading a save does: TES's preload of every body part data's models (its parts' limb models among them; 1.7.99
+    /// 0x1401A8AB0) and the actors' beast-form preloads.
+    static auto releaseUnlistedPreloads(const std::vector<RE::NiPointer<RE::Actor>>& actors) -> SessionPreloads;
 
     /// @brief After the purge: preloads them again from the new files.
     static void restoreSessionPreloads(const SessionPreloads& preloads);
@@ -140,10 +145,16 @@ public:
     struct EngineHolders {
         bool isCameraShake = false;
         bool isLockpicking = false;
-        /// @brief A race whose decapitation models were let go of, and the sexes whose copies it kept.
+        /// @brief A race whose decapitation models were let go of, and what its copy nodes held, by sex and node. The
+        /// races whose actors wear the same armor share its masters, which the last one decapitated holds: a copy node
+        /// of the others is there and empty.
         struct Decapitation {
+            struct Copy {
+                bool exists = false;
+                std::vector<std::string> paths; // Of the masters it held.
+            };
             RE::TESRace* race = nullptr;
-            std::array<bool, 2> hadCopies {};
+            std::array<std::array<Copy, 2>, 2> copies {};
         };
         std::vector<Decapitation> decapitations;
 
@@ -157,7 +168,8 @@ public:
     static auto releaseEngineHolders(const std::unordered_map<const RE::NiAVObject*,
                                                               std::string>& masters) -> EngineHolders;
 
-    /// @brief After the purge: loads them again as the engine does, from the new files.
+    /// @brief After the purge: loads them again as the engine does, from the new files. A race's copy nodes hold the new
+    /// masters of the models they held, and the ones that were empty are there empty again.
     static void restoreEngineHolders(const EngineHolders& holders);
 
     /// @brief Before the purge: a magic item whose preload holds one of `paths` lets go of it as its last holder does,

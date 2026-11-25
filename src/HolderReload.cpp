@@ -38,8 +38,9 @@ namespace {
     // A sky flag CommonLib does not name: Sky::SetClimate raises it (0x140414FB0), and the sky's update then loads the
     // climate's night sky and clears it.
     constexpr std::uint32_t CLIMATE_MODEL_CHANGED_FLAG = 1U << 6;
-    // TES's session preload slots (SE, AE), with their preload and release at 0x1401A83D0..0x1401A8A30.
+    // TES's session preload slots (SE, AE), with their preload and release at 0x1401A83D0..0x1401A8CA0.
     constexpr std::ptrdiff_t ALWAYS_LOADED_SLOT = 0x18; // Into TES's second runtime data: 1.7.99 TES+0x160.
+    constexpr std::ptrdiff_t BODY_PART_DATA_SLOT = 0x28; // 1.7.99 TES+0x170.
     constexpr std::ptrdiff_t BLOOD_SLOT = 0x30; // 1.7.99 TES+0x178.
 
     /// @brief The destruction data of a base that has stages, nullptr for a base without.
@@ -321,6 +322,30 @@ namespace {
             &REL::RelocateMember<RE::NiPointer<RE::NiNode>>(&race, offset),
             &REL::RelocateMember<RE::NiPointer<RE::NiNode>>(&race, offset + 8),
         };
+    }
+
+    /// @brief The path of a master a race's copy node holds: one of the sex's decapitation armor models, either weight,
+    /// as the fill demands them. Empty when it is none of them loaded.
+    auto decapitationPathOf(const RE::TESRace& race,
+                            std::uint32_t sex,
+                            const RE::NiAVObject& master) -> std::string
+    {
+        const auto* const armor = race.decapitateArmors[sex];
+        if (armor == nullptr) {
+            return {};
+        }
+        for (const auto* const addon : armor->armorAddons) {
+            if (addon == nullptr) {
+                continue;
+            }
+            for (const bool isCounterpart : {false, true}) {
+                auto path = Paths::model(addon->bipedModels[sex], isCounterpart);
+                if (!path.empty() && Engine::loadedModel(path).get() == &master) {
+                    return path;
+                }
+            }
+        }
+        return {};
     }
 
 }
@@ -780,10 +805,16 @@ auto HolderReload::releaseSessionPreloads(const std::unordered_set<std::string>&
     return preloads;
 }
 
-auto HolderReload::releaseBeastFormPreloads(const std::vector<RE::NiPointer<RE::Actor>>& actors)
+auto HolderReload::releaseUnlistedPreloads(const std::vector<RE::NiPointer<RE::Actor>>& actors)
     -> HolderReload::SessionPreloads
 {
     SessionPreloads preloads;
+    // As the load-game reset lets go of it (0x14065B460).
+    preloads.hasBodyPartData = RE::TES::GetSingleton() != nullptr && tesSlot(BODY_PART_DATA_SLOT) != nullptr;
+    if (preloads.hasBodyPartData) {
+        callTES(REL::RelocationID(13246, 13397));
+    }
+
     static const REL::Relocation<void (*)(RE::Actor*)> removeBeastForm {REL::RelocationID(37045, 38073)};
     for (const auto& actor : actors) {
         if (actor->extraList.HasType(RE::ExtraDataType::kResourcesPreload)) {
@@ -801,6 +832,9 @@ void HolderReload::restoreSessionPreloads(const SessionPreloads& preloads)
     }
     if (preloads.hasBlood) {
         callTES(REL::RelocationID(13243, 13394));
+    }
+    if (preloads.hasBodyPartData) {
+        callTES(REL::RelocationID(13245, 13396));
     }
 
     static const REL::Relocation<void (*)(RE::Actor*)> createBeastForm {REL::RelocationID(37046, 38074)};
@@ -951,9 +985,18 @@ auto HolderReload::releaseEngineHolders(const std::unordered_map<const RE::NiAVO
                 }
                 handles.clear();
                 const auto nodes = decapitationNodes(*race, sex);
-                released.hadCopies.at(sex) = static_cast<bool>(*nodes.front());
-                for (auto* const node : nodes) {
-                    node->reset();
+                for (std::size_t slot = 0; slot < nodes.size(); slot++) {
+                    auto& copy = released.copies.at(sex).at(slot);
+                    auto& node = *nodes.at(slot);
+                    copy.exists = static_cast<bool>(node);
+                    if (node) {
+                        for (const auto& child : node->GetChildren()) {
+                            if (auto path = child ? decapitationPathOf(*race, sex, *child) : std::string(); !path.empty()) {
+                                copy.paths.push_back(std::move(path));
+                            }
+                        }
+                    }
+                    node.reset();
                 }
             }
             holders.decapitations.push_back(released);
@@ -991,14 +1034,39 @@ void HolderReload::restoreEngineHolders(const EngineHolders& holders)
     }
 
     // As the data load and the next decapitation would: the preload demands the armor's models for both sexes again,
-    // and the fill copies them for each sex that kept copies.
+    // and the fill copies them for each sex whose copies held them. The fill attaches the masters themselves, which
+    // leave the copy node of a race filled before (1.7.99 0x1403E7930): the last race filled would take every shared
+    // master, so each goes back to the node that held its old one, and a node that was empty is there empty again.
     static const REL::Relocation<void (*)(RE::TESRace*)> preload {REL::RelocationID(24842, 25362)};
     static const REL::Relocation<void (*)(RE::TESRace*, std::uint32_t)> fill {REL::RelocationID(24843, 25363)};
-    for (const auto& [race, hadCopies] : holders.decapitations) {
+    for (const auto& [race, copies] : holders.decapitations) {
         preload(race);
         for (std::uint32_t sex = 0; sex < RE::SEXES::kTotal; sex++) {
-            if (hadCopies.at(sex)) {
+            if (std::ranges::any_of(copies.at(sex), [](const auto& copy) -> bool { return !copy.paths.empty(); })) {
                 fill(race, sex);
+            }
+        }
+    }
+    for (const auto& [race, copies] : holders.decapitations) {
+        for (std::uint32_t sex = 0; sex < RE::SEXES::kTotal; sex++) {
+            const auto nodes = decapitationNodes(*race, sex);
+            for (std::size_t slot = 0; slot < nodes.size(); slot++) {
+                const auto& copy = copies.at(sex).at(slot);
+                auto& node = *nodes.at(slot);
+                if (!copy.exists) {
+                    continue;
+                }
+                if (!node) {
+                    node.reset(RE::NiNode::Create());
+                }
+                for (std::uint16_t i = node->GetChildren().capacity(); i-- > 0;) {
+                    node->DetachChildAt(i);
+                }
+                for (const auto& path : copy.paths) {
+                    if (const auto master = Engine::loadedModel(path)) {
+                        node->AttachChild(master.get(), true);
+                    }
+                }
             }
         }
     }

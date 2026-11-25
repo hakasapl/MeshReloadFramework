@@ -38,7 +38,8 @@ namespace MRF::Reload {
 
 namespace {
 
-    constexpr unsigned BUSY_RETRY_FRAMES = 120; // Retries while grass or LOD is busy, about two seconds.
+    constexpr unsigned BUSY_RETRY_FRAMES = 3600; // Retries while grass or LOD is busy (crossing cells), about a minute.
+    constexpr unsigned LOD_LOAD_FRAMES = 600; // Waits for the LOD system to show a reloaded block again, about 10 s.
     constexpr unsigned SOUND_WAIT_FRAMES = 30; // The audio thread lets go of a root within milliseconds.
     constexpr unsigned FOLLOW_UPS = 30; // Retries of references the model loader is loading, 2, 4 and 8 presents apart,
     constexpr unsigned FOLLOW_UP_FRAMES = 10; // then ten: about five seconds in all.
@@ -624,23 +625,90 @@ namespace {
         return 0;
     }
 
-    /// @brief Retries a release the engine was busy for, once a frame. `attempt` is false while still busy.
-    void retryLater(const char* name,
-                    std::function<bool()> attempt,
-                    unsigned attemptsLeft = BUSY_RETRY_FRAMES)
+    void finishRequests(Asked asked,
+                        bool isReportedNow);
+
+    // Main thread: how many grass and LOD reloads still wait for the engine, by path; a request of the path waits too.
+    std::unordered_map<std::string, unsigned> s_engineWaits; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+    /// @brief Work a pass left for the engine to let it do: tried once a frame until it is done.
+    struct EngineWait {
+        const char* name = nullptr;
+        PathSet paths; // Their requests are reported done once it ends.
+        std::function<bool()> attempt; // False while it still waits.
+        unsigned attemptsLeft = 0;
+        std::string giveUp; // Logged when the frames run out.
+    };
+
+    void endEngineWait(const PathSet& paths)
     {
-        if (attemptsLeft == 0U || !Frame::isHooked()) {
-            Logger::info("The changed {} is not reloaded: the engine stayed busy", name);
+        for (const auto& path : paths) {
+            if (const auto found = s_engineWaits.find(path); found != s_engineWaits.end() && --found->second == 0U) {
+                s_engineWaits.erase(found);
+            }
+        }
+        finishRequests({}, false);
+    }
+
+    void stepEngineWait(const std::shared_ptr<EngineWait>& wait)
+    {
+        if (wait->attemptsLeft == 0U || !Frame::isHooked()) {
+            Logger::info("{}", wait->giveUp);
+            endEngineWait(wait->paths);
             return;
         }
 
-        Frame::addTask([name, attempt = std::move(attempt), attemptsLeft] -> void {
-            runGuarded(name, [&] -> void {
-                if (!attempt()) {
-                    retryLater(name, attempt, attemptsLeft - 1);
-                }
-            });
+        Frame::addTask([wait] -> void {
+            bool isDone = true;
+            runGuarded(wait->name, [&] -> void { isDone = wait->attempt(); });
+            if (isDone) {
+                endEngineWait(wait->paths);
+                return;
+            }
+            wait->attemptsLeft--;
+            stepEngineWait(wait);
         });
+    }
+
+    /// @brief Retries work the engine was busy for, or waits for what it finishes on its own, once a frame. The paths'
+    /// requests wait for it, so the done callbacks hear of them once it ended.
+    void retryLater(const char* name,
+                    PathSet paths,
+                    std::function<bool()> attempt,
+                    unsigned attempts,
+                    std::string giveUp)
+    {
+        for (const auto& path : paths) {
+            s_engineWaits[path]++;
+        }
+        stepEngineWait(std::make_shared<EngineWait>(EngineWait {
+            .name = name,
+            .paths = std::move(paths),
+            .attempt = std::move(attempt),
+            .attemptsLeft = attempts,
+            .giveUp = std::move(giveUp),
+        }));
+    }
+
+    /// @brief The paths of LOD blocks among `paths`.
+    auto lodPaths(const PathSet& paths) -> PathSet
+    {
+        PathSet blocks;
+        for (const auto& path : paths) {
+            if (path.ends_with(".bto") || path.ends_with(".btr") || path.ends_with(".btt")) {
+                blocks.insert(path);
+            }
+        }
+        return blocks;
+    }
+
+    /// @brief Waits for the LOD system to show the restored blocks: one it still loads shows a frame or more later.
+    void finishLodLater(const PathSet& paths,
+                        LodReload::Pending pending)
+    {
+        retryLater(
+            "LOD restore", lodPaths(paths), [pending = std::move(pending)] -> bool { return LodReload::finish(pending); },
+            LOD_LOAD_FRAMES, "A reloaded LOD block did not show again: the LOD system loads it when it shows it there");
     }
 
     /// @brief The master nodes the purge has to free: those of the changed paths, the stale references' paths and the
@@ -1013,7 +1081,7 @@ namespace {
 
         if (grassStatus == Status::BUSY) {
             retryLater(
-                "grass",
+                "grass", globalPaths,
                 [paths = globalPaths, worldSpace = RE::TES::GetSingleton()->GetRuntimeData2().worldSpace] -> bool {
                     // Grass loaded in another worldspace since was built from the new bytes already.
                     const auto* const tes = RE::TES::GetSingleton();
@@ -1027,18 +1095,24 @@ namespace {
                         std::ignore = restoreGrass(std::move(pending));
                     }
                     return status != Status::BUSY;
-                });
+                },
+                BUSY_RETRY_FRAMES, "The changed grass is not reloaded: the engine stayed busy");
         }
         if (lodStatus == Status::BUSY) {
-            retryLater("LOD", [paths = globalPaths] -> bool {
-                LodReload::Pending pending;
-                const auto status = LodReload::release(paths, pending);
-                if (status == Status::RELEASED) {
-                    Engine::releaseUnused();
-                    LodReload::restore(pending);
-                }
-                return status != Status::BUSY;
-            });
+            retryLater(
+                "LOD", lodPaths(globalPaths),
+                [paths = globalPaths] -> bool {
+                    LodReload::Pending pending;
+                    const auto status = LodReload::release(paths, pending);
+                    if (status == Status::RELEASED) {
+                        Engine::releaseUnused();
+                        if (!LodReload::restore(pending)) {
+                            finishLodLater(paths, std::move(pending));
+                        }
+                    }
+                    return status != Status::BUSY;
+                },
+                BUSY_RETRY_FRAMES, "The changed LOD is not reloaded: the engine stayed busy");
         }
 
         const bool didRelease = !objects.empty() || !actorPending.isEmpty() || !effects.isEmpty()
@@ -1048,8 +1122,9 @@ namespace {
             || !engineHolders.isEmpty() || !transientSwaps.isEmpty() || menuPreview.isReleased;
 
         // A changed path the database still holds after the purge was kept by something the reload did not reach. The
-        // beast-form preloads may: they let go and preload again from the new bytes, as at a save load. A loaded path
-        // that nothing the reload knows shows is purged too, so that it loads again, or is found pinned.
+        // preloads whose models it cannot list may (TES's of the body part data, the beast forms'): they let go and
+        // preload again from the new bytes, as at a save load. A loaded path that nothing the reload knows shows is
+        // purged too, so that it loads again, or is found pinned.
         PathSet pinnedPaths;
         const auto findPinned = [&] -> void {
             pinnedPaths.clear();
@@ -1064,10 +1139,14 @@ namespace {
             runGuarded("purge", [&] -> void {
                 purge();
                 findPinned();
-                HolderReload::SessionPreloads beastForms;
-                if (!pinnedPaths.empty() && !selection.isFollowUp) {
-                    beastForms = HolderReload::releaseBeastFormPreloads(candidates.loadedActors);
-                    if (!beastForms.isEmpty()) {
+                // A head part is pinned by the old head, which lets go of it a frame later (below), not by a preload.
+                const auto headPaths = actorPending.headPaths();
+                HolderReload::SessionPreloads unlisted;
+                if (!selection.isFollowUp && std::ranges::any_of(pinnedPaths, [&headPaths](const std::string& path) -> bool {
+                        return !headPaths.contains(path);
+                    })) {
+                    unlisted = HolderReload::releaseUnlistedPreloads(candidates.loadedActors);
+                    if (!unlisted.isEmpty()) {
                         Engine::releaseUnused();
                         findPinned();
                     }
@@ -1077,7 +1156,7 @@ namespace {
                 // preloads and every later load read the new bytes. A head part stays pinned: the old head lets go of
                 // its parts a frame later, and the head built again then reads the new bytes, which a head built now
                 // from a retired part would not.
-                std::erase_if(pinnedPaths, [headPaths = actorPending.headPaths()](const std::string& path) -> bool {
+                std::erase_if(pinnedPaths, [&headPaths](const std::string& path) -> bool {
                     if (headPaths.contains(path) || !Engine::retireModel(path)) {
                         Logger::debug("{} stayed loaded through the purge", path);
                         return false;
@@ -1098,7 +1177,7 @@ namespace {
                 }
                 std::ignore = ActorReload::evictFaceGenModels(releasedPaths);
                 HolderReload::restoreSessionPreloads(sessionPreloads);
-                HolderReload::restoreSessionPreloads(beastForms);
+                HolderReload::restoreSessionPreloads(unlisted);
                 HolderReload::restoreEngineHolders(engineHolders);
                 result.pinnedPaths = pinnedPaths.size();
                 result.pinned = pinnedPaths;
@@ -1169,7 +1248,11 @@ namespace {
             runGuarded("grass restore", [&] -> void { result.grassCells = restoreGrass(std::move(grass)); });
         }
         if (lodStatus == Status::RELEASED) {
-            runGuarded("LOD restore", [&] -> void { LodReload::restore(lod); });
+            runGuarded("LOD restore", [&] -> void {
+                if (!LodReload::restore(lod)) {
+                    finishLodLater(globalPaths, std::move(lod));
+                }
+            });
         }
 
         runGuarded("transient swap", [&] -> void { result.effects += TransientReload::restore(transientSwaps); });
@@ -1314,7 +1397,8 @@ namespace {
 
     auto isPathWaiting(const std::string& path) -> bool
     {
-        return s_retrying.contains(path) || std::ranges::any_of(s_stale, [&path](const auto& entry) -> bool {
+        return s_retrying.contains(path) || s_engineWaits.contains(path)
+            || std::ranges::any_of(s_stale, [&path](const auto& entry) -> bool {
             return entry.second.reference.paths.contains(path);
         });
     }
@@ -1890,6 +1974,7 @@ void forgetStale()
     s_stale.clear();
     s_pinnedRetries.clear();
     s_retrying.clear();
+    s_engineWaits.clear(); // Their retries end on their own: another worldspace, or nothing to wait for.
     finishRequests({}, true);
 }
 

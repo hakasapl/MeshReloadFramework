@@ -57,7 +57,7 @@ public:
         auto operator=(Pending&&) -> Pending& = default;
         ~Pending() = default;
 
-        [[nodiscard]] auto isEmpty() const -> bool { return m_actors.empty(); }
+        [[nodiscard]] auto isEmpty() const -> bool { return m_actors.empty() && m_graphLinks.empty(); }
 
         /// @brief The changed paths the released actors' heads are built from.
         [[nodiscard]] auto headPaths() const -> std::unordered_set<std::string>
@@ -68,6 +68,14 @@ public:
             }
             return paths;
         }
+
+        /// @brief One animation graph manager following another's (1.7.99 0x140BC0C00 keeps the followed one in the
+        /// follower's dependents, +0x58): a mount's follows its rider's. By holder, as the unload replaces the manager.
+        struct GraphLink {
+            RE::ObjectRefHandle follower;
+            RE::ObjectRefHandle followed;
+            bool isBound = false; // The follower's channels are bound to the followed manager (the entry's low bit).
+        };
 
     private:
         friend class ActorReload;
@@ -88,9 +96,11 @@ public:
         };
 
         std::vector<ReleasedActor> m_actors;
+        std::vector<GraphLink> m_graphLinks; // Undone at the unload of an actor's 3D, made again by restore().
     };
 
-    /// @brief Before the purge, for an actor that is rebuilt: unloads its 3D when its skeleton changed; otherwise
+    /// @brief Before the purge, for an actor that is rebuilt: unloads its 3D when its skeleton changed (undoing its
+    /// graph's links to and from other graphs, a mount's to its rider's, which restore() makes again); otherwise
     /// removes the parts of both bipeds naming a changed path, the facegen handle and face node when the head changed,
     /// and every animation object when one changed.
     /// @return Whether anything changed; pending is left alone otherwise.
@@ -122,7 +132,8 @@ public:
     };
 
     /// @brief After the purge: rebuilds what release() took (a whole 3D through Update3DModel's skeleton step), sends
-    /// SKSE's NiNodeUpdateEvent and requests the animation objects again. A head built from one of the `pinned` paths
+    /// SKSE's NiNodeUpdateEvent, requests the animation objects again and links the graphs release() unlinked again
+    /// (on a later frame for an actor whose skeleton step waits for the model loader). A head built from one of the `pinned` paths
     /// would take its old model again (the old head lets go of it a frame later): it is left off and reported stale.
     /// Empties pending. Main thread, between two frames.
     /// @brief Erases the face-gen manager's cached models (keyed by a head part's .nif) of the head parts whose .nif or

@@ -181,30 +181,45 @@ auto release(const std::unordered_set<std::string>& paths,
             }
             const auto mask = static_cast<std::uint8_t>((hasBlock ? blockMask : 0) | (hasMapBlock ? MAP_MASK : 0));
             if (mask != 0) {
-                pending.emplace_back(&node, mask);
+                pending.nodes.emplace_back(&node, mask);
             }
         }
     });
 
     static const REL::Relocation<void (*)(RE::BGSTerrainNode*, std::uint8_t)> unload {
         REL::RelocationID(31052, 31839)};
-    for (const auto& [node, mask] : pending) {
+    for (const auto& [node, mask] : pending.nodes) {
         unload(node, mask);
     }
+    pending.manager = manager;
     return pending.empty() ? Status::NOTHING_TO_DO : Status::RELEASED;
 }
 
-void restore(const Pending& pending)
+auto restore(const Pending& pending) -> bool
 {
-    // In an interior the engine requests the blocks again once the player is back outside.
+    return finish(pending);
+}
+
+auto finish(const Pending& pending) -> bool
+{
+    // In an interior or another worldspace the engine requests the blocks again once the player is back outside, in
+    // that worldspace's tree; the nodes of this one are gone with it.
     auto* const manager = activeManager();
-    if (pending.empty() || manager == nullptr || isInterior()) {
-        return;
+    if (pending.empty() || manager == nullptr || manager != pending.manager || isInterior()) {
+        return true;
     }
 
     update(*manager);
     flush();
     update(*manager);
+
+    // The update requests a block again only where the LOD shows it; the map's blocks load with the map.
+    return std::ranges::all_of(pending.nodes, [](const auto& entry) -> bool {
+        const auto& [node, mask] = entry;
+        return ((mask & TERRAIN_MASK) == 0 || (node->terrain != nullptr && node->terrain->block != nullptr))
+            && ((mask & OBJECT_MASK) == 0 || (node->objects != nullptr && node->objects->block != nullptr))
+            && ((mask & TREE_MASK) == 0 || (node->trees != nullptr && node->trees->block != nullptr));
+    });
 }
 
 auto loadedPaths() -> std::vector<std::string>

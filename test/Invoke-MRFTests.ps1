@@ -2,8 +2,10 @@
 .SYNOPSIS
     Runs the MeshReloadFramework in-game cases (test/README.md) and writes a results table.
 .DESCRIPTION
+    The cases are in the MRFTest plugin (test/plugin/cases, in the order test/plugin/Cases.cpp lists them); this script
+    sets the game up, starts the run with the plugin's "runcases" command and writes down what it reports.
     Without -Attach: backs up the MO2 profile, deploys the built framework and the MRFTest plugin, starts the game
-    through MO2, loads the configured save, runs the cases scene by scene, quits the game and restores the profile.
+    through MO2, loads the configured save, runs the cases, quits the game and restores the profile.
     With -Attach: runs against a game that already has both plugins loaded and a save loaded, and leaves it running.
 .EXAMPLE
     ./test/Invoke-MRFTests.ps1
@@ -11,11 +13,12 @@
     ./test/Invoke-MRFTests.ps1 -Attach -Name skeleton*, facegen
 .EXAMPLE
     ./test/Invoke-MRFTests.ps1 -Keep -Name audit-start   # set up, start the game and leave it running
+
 .EXAMPLE
     ./test/Invoke-MRFTests.ps1 -Coverage                 # check every README row and API entry has a case; no game
 #>
 param(
-    # Cases to run, by name (wildcards allowed); all when empty.
+    # Cases to run, by name (* and ? allowed); all when empty.
     [string[]]$Name = @(),
     # Scenes to run; all when empty.
     [string[]]$Scene = @(),
@@ -26,16 +29,18 @@ param(
     # Settings that override MRFTest.config.psd1, e.g. @{ Save = "MySave" }.
     [hashtable]$Config = @{},
     # Only check the cases against the README's reload matrix and API tables (Get-MRFCoverage); needs no game.
-    [switch]$Coverage
+    [switch]$Coverage,
+    # How long a run may go without a result before it is given up on (the game hung).
+    [int]$StallMinutes = 10
 )
 
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "MRFTest.psm1") -Force
 $settings = Import-MRFConfig -Overrides $Config
-. (Join-Path $PSScriptRoot "MRFTest.cases.ps1")
+$cases = Get-MRFCases
 
 if ($Coverage) {
-    $report = Get-MRFCoverage -Cases $MRFCases
+    $report = Get-MRFCoverage -Cases $cases
     Write-Host "$($report.Cases) cases for $($report.Rows) matrix rows and $($report.Api) exports, Papyrus functions, mod events and console commands"
     foreach ($row in $report.UncoveredRows) { Write-Host "   no case for: $row" -ForegroundColor Red }
     foreach ($entry in $report.UncoveredApi) { Write-Host "   no case for: $entry" -ForegroundColor Red }
@@ -45,7 +50,7 @@ if ($Coverage) {
     exit [int]($problems -gt 0)
 }
 
-$selected = @($MRFCases | Where-Object {
+$selected = @($cases | Where-Object {
         $case = $_
         (-not $Name.Count -or ($Name | Where-Object { $case.Name -like $_ })) -and (-not $Scene.Count -or $case.Scene -in $Scene)
     })
@@ -54,9 +59,15 @@ if (-not $selected.Count) { throw "No case matches" }
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $folder = Join-Path $settings.ResultsFolder $stamp
 New-Item -ItemType Directory -Force -Path $folder | Out-Null
-$run = @{ Folder = $folder; UsedActors = @() }
 $results = [System.Collections.Generic.List[object]]::new()
 $backup = $null
+$casesFile = Join-Path $settings.CommandFolder "cases.txt"
+
+function Read-MRFCasesFile {
+    if (-not (Test-Path $casesFile)) { return @() }
+    $stream = [IO.File]::Open($casesFile, "Open", "Read", "ReadWrite")
+    try { return @((New-Object IO.StreamReader($stream)).ReadToEnd() -split "`r?`n" | Where-Object { $_ }) } finally { $stream.Dispose() }
+}
 
 try {
     if (-not $Attach) {
@@ -68,34 +79,45 @@ try {
         throw "-Attach needs the game running with MRFTest loaded"
     }
     $logStart = Get-MRFLogCount
-    Invoke-MRF -Command @(@("console set gamehour to 12") + @(if (-not $Attach) { "console tgm" })) | Out-Null
 
-    foreach ($sceneName in $MRFScenes.Keys) {
-        $cases = @($selected | Where-Object { $_.Scene -eq $sceneName })
-        if (-not $cases.Count) { continue }
-        Write-Host "== $sceneName"
-        if ($MRFScenes[$sceneName].Count) {
-            $state = Enter-MRFScene -Commands $MRFScenes[$sceneName]
-            Write-Host "   $state"
-        }
-        foreach ($case in $cases) {
-            $started = Get-Date
-            try {
-                $result = & $case.Test $run | Select-Object -Last 1
-                if (-not $result) { $result = New-MRFResult fail "the case returned nothing" }
-            } catch {
-                $result = New-MRFResult fail "error: $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
-                if (-not (Test-MRFGameRunning)) {
-                    $results.Add([pscustomobject]@{ Name = $case.Name; Row = $case.Row; Scene = $sceneName; Status = "fail"; Seconds = 0; Detail = "the game is gone (crash?)" })
-                    throw "The game stopped during $($case.Name)"
-                }
+    # The plugin runs the cases on a thread of its own and writes each result to cases.txt as it is done. The first
+    # run turns god mode on; an attached game keeps what it has.
+    $started = Invoke-MRF -Command ("runcases {0}|{1}|{2}" -f ($Name -join ","), ($Scene -join ","), [int](-not $Attach))
+    if ($started -notmatch "runcases: \d+ cases") { throw "The plugin did not start the run: $started" }
+    $seen = 0
+    $isDone = $false
+    $scene = $null
+    $lastProgress = Get-Date
+    while (-not $isDone) {
+        $lines = @(Read-MRFCasesFile)
+        for (; $seen -lt $lines.Count; $seen++) {
+            $line = $lines[$seen]
+            $lastProgress = Get-Date
+            if ($line.StartsWith("@scene`t")) {
+                $fields = $line -split "`t", 3
+                $scene = $fields[1]
+                Write-Host "== $scene"
+                Write-Host "   $($fields[2])"
+            } elseif ($line.StartsWith("@case`t")) {
+                $result = ConvertFrom-MRFCaseLine $line
+                if ($result.Scene -ne $scene) { $scene = $result.Scene; Write-Host "== $scene" }
+                $results.Add($result)
+                $color = @{ pass = "Green"; fail = "Red"; skip = "Yellow"; info = "Cyan" }[$result.Status]
+                Write-Host ("   {0,-26} {1,-4} {2}" -f $result.Name, $result.Status, ($result.Detail -split "`n")[0]) -ForegroundColor $color
+            } elseif ($line.StartsWith("@done")) {
+                $isDone = $true
+            } elseif ($line.StartsWith("@error")) {
+                Write-Warning $line
             }
-            $seconds = [int]((Get-Date) - $started).TotalSeconds
-            $results.Add([pscustomobject]@{ Name = $case.Name; Row = $case.Row; Scene = $sceneName; Status = $result.Status; Seconds = $seconds; Detail = $result.Detail })
-            $color = @{ pass = "Green"; fail = "Red"; skip = "Yellow"; info = "Cyan" }[$result.Status]
-            $firstLine = ($result.Detail -split "`n")[0]
-            Write-Host ("   {0,-26} {1,-4} {2}" -f $case.Name, $result.Status, $firstLine) -ForegroundColor $color
         }
+        if ($isDone) { break }
+        if (-not (Test-MRFGameRunning)) {
+            $next = $selected | Where-Object { $_.Name -notin $results.Name } | Select-Object -First 1
+            if ($next) { $results.Add([pscustomobject]@{ Name = $next.Name; Row = $next.Row; Scene = $next.Scene; Status = "fail"; Seconds = 0; Detail = "the game is gone (crash?)" }) }
+            throw "The game stopped$(if ($next) { " during $($next.Name)" })"
+        }
+        if (((Get-Date) - $lastProgress).TotalMinutes -gt $StallMinutes) { throw "No result for $StallMinutes minutes: the game hung?" }
+        Start-Sleep -Seconds 1
     }
     Get-MRFLogLines -After $logStart | Set-Content (Join-Path $folder "framework.log")
 } finally {
@@ -106,6 +128,8 @@ try {
         if ($entry.Status -eq "info") { Set-Content (Join-Path $folder "$($entry.Name).txt") $entry.Detail }
     }
     Set-Content (Join-Path $folder "results.md") $table
+    $runLog = Join-Path $settings.CommandFolder "run.log"
+    if (Test-Path $runLog) { Copy-Item $runLog (Join-Path $folder "run.log") }
     $counts = $results | Group-Object Status | ForEach-Object { "$($_.Count) $($_.Name)" }
     Write-Host "Results: $($counts -join ', ') -> $(Join-Path $folder 'results.md')"
     if ($backup -and $Keep) {

@@ -22,7 +22,8 @@ void setReference3D(RE::TESObjectREFR& reference,
                     RE::NiAVObject* object);
 
 /// @brief TES's attach of a reference without 3D to its cell: Load3D without background loading, the cell and shadow
-/// scene, havok. What the model loader's finish and ClearDestruction run.
+/// scene, havok. What the model loader's finish and ClearDestruction run. The 3D is loaded first, as the model loader's
+/// finish sets it first, so an actor keeps the process level it has with 3D.
 void attachReference3D(RE::TESObjectREFR& reference);
 
 /// @brief The engine's release of what only its databases hold, as at a worldspace change (1.7.99 0x14075F580): the I/O

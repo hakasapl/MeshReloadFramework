@@ -107,6 +107,47 @@ namespace {
         parent->AttachChild(light, true);
     }
 
+    /// @brief Lets go of the reference's animation graph as Set3D(nullptr) does (1.7.99 0x1402EAD30): the active graph's
+    /// sinks get its GraphDeleting event, the holder lets go of the manager (0x140553EB0) and the garbage collector takes
+    /// it (0x14064DE10). Set3D with a new 3D keeps the graph, which goes on driving the nodes it was built on.
+    void releaseAnimationGraph(RE::TESObjectREFR& reference)
+    {
+        RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
+        if (!reference.GetAnimationGraphManager(manager) || !manager) {
+            return;
+        }
+        {
+            auto& data = manager->GetRuntimeData();
+            const RE::BSSpinLockGuard locker(data.updateLock);
+            if (data.activeGraph < manager->graphs.size()) {
+                if (const auto& graph = manager->graphs[data.activeGraph]) {
+                    const RE::BSAnimationGraphEvent event {
+                        .tag = RE::FixedStrings::GetSingleton()->graphDeleting,
+                        .holder = &reference,
+                        .payload = RE::BSFixedString(),
+                    };
+                    graph->GetEventSource<RE::BSAnimationGraphEvent>()->SendEvent(&event);
+                }
+            }
+        }
+        using ReleaseFn = void (*)(RE::IAnimationGraphManagerHolder*);
+        static const REL::Relocation<ReleaseFn> release {REL::RelocationID(32153, 32897)};
+        release(&reference);
+        using CollectFn = void (*)(RE::GarbageCollector*, RE::BSTSmartPointer<RE::BSAnimationGraphManager>*);
+        static const REL::Relocation<CollectFn> collect {REL::RelocationID(35494, 36461)};
+        if (auto* const collector = RE::GarbageCollector::GetSingleton()) {
+            collect(collector, &manager);
+        }
+    }
+
+    /// @brief Sets up the animation of the reference's 3D as Load3D does once it set the 3D (1.7.99 0x1402FCFF0): the
+    /// graphs the model's behavior data names are loaded and bound to it, or its controller sequences start.
+    void setUpAnimation(RE::TESObjectREFR& reference)
+    {
+        static const REL::Relocation<void (*)(RE::TESObjectREFR*)> setUp {REL::RelocationID(19709, 20103)};
+        setUp(&reference);
+    }
+
     /// @brief Shows a fresh clone of the reference's base in place of its 3D, with what follows the 3D moved along.
     /// False when the reference keeps its old 3D (no clone, or another thread held its lock).
     auto swap3D(RE::TESObjectREFR& reference) -> bool
@@ -131,17 +172,23 @@ namespace {
         // Set3D with an old 3D detaches it, copies its local transform and scale to the new root and attaches that to
         // the same parent (1.7.99 0x1402EAD30); a projectile's override leaves its launch done while given a node. It
         // needs a fade node root (0x1402EB804): a model without one shows under the old root instead, which stays.
+        // A graph (a fireball's BeginLoopEnd) points at the old 3D's nodes, which go with it: it is let go of while
+        // `keep` holds them, and the new 3D gets its own, as at a launch. Under a kept root, whose behavior data is the
+        // old model's, it gets none.
         const bool isFadeRoot = fresh->AsFadeNode() != nullptr;
         if (isFadeRoot) {
             Engine::setReference3D(reference, fresh.get());
             if (reference.Get3D() != fresh.get()) {
                 return false;
             }
+            releaseAnimationGraph(reference);
+            setUpAnimation(reference);
         } else {
             auto* const root = old->AsNode();
             if (root == nullptr) {
                 return false;
             }
+            releaseAnimationGraph(reference);
             for (std::uint16_t i = root->GetChildren().capacity(); i-- > 0;) {
                 root->DetachChildAt(i);
             }

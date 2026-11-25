@@ -30,10 +30,14 @@ void setReference3D(RE::TESObjectREFR& reference,
 
 void attachReference3D(RE::TESObjectREFR& reference)
 {
-    // 1.7.99 0x1401A5D30, given no queued reference and no 3D.
+    // 1.7.99 0x1401A5D30, given no queued reference, and for an actor the 3D, which Load3D sets first, as the model
+    // loader's finish sets the queued 3D first (0x140192E40): before it loads the 3D the attach moves an actor to the
+    // process level it should have (0x1406884E0), which is high only for one with 3D or queued (0x140688BE0). An actor
+    // without would go to middle low, which takes a dead body's ragdoll out of the world.
     using Fn = void (*)(RE::TES*, RE::TESObjectREFR*, RE::TESObjectCELL*, void*, bool, RE::NiAVObject*);
     static const REL::Relocation<Fn> fn {REL::RelocationID(13209, 13355)};
-    fn(RE::TES::GetSingleton(), &reference, reference.GetParentCell(), nullptr, false, nullptr);
+    auto* const object = reference.Is(RE::FormType::ActorCharacter) && reference.Get3D() == nullptr ? reference.Load3D(false) : nullptr;
+    fn(RE::TES::GetSingleton(), &reference, reference.GetParentCell(), nullptr, false, object);
 }
 
 void releaseUnused()

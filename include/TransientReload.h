@@ -15,8 +15,9 @@ namespace MRF {
  * actors keep for their arrows' projectiles (MiddleHighProcessData +0x278, 1.7.99 0x1407272F0), whose pool entry would
  * hand out clones of the old model, and the muzzle flashes high processes keep per projectile. After the purge,
  * restore() puts a clone of the new model where the old one was: a projectile or explosion gets it through Set3D, which
- * keeps the old root's transform (1.7.99 0x1402EAD30), with its light, sounds, havok and controllers following; an
- * impact particle and a stuck arrow get it under the old node's parent, with the old local transform. Lifetimes, ages,
+ * keeps the old root's transform (1.7.99 0x1402EAD30), with its light, sounds, havok and controllers following, and its
+ * animation graph let go of and built for the new 3D (Set3D with a new 3D keeps the graph on the old nodes); an impact
+ * particle and a stuck arrow get it under the old node's parent, with the old local transform. Lifetimes, ages,
  * velocities and targets stay.
  */
 class TransientReload {
