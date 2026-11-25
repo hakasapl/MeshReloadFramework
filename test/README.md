@@ -38,7 +38,8 @@ Name patterns take `*` and `?`. The runner starts the run with the plugin's `run
 `MRFTest\cases.txt`, where the plugin writes each result as it is done; it gives up when the game exits, or when no
 result came for `-StallMinutes` (10).
 
-Every row of the reload matrix in the [README](../README.md) has at least one case, and each case's `Row` in
+Every row of the reload matrix in the [README](../README.md) has at least one case, but a 🔴 row, which the framework
+does not reload, and each case's `Row` in
 `plugin/Cases.cpp` says which: it
 starts a matrix row's text, names an export, a Papyrus function (`MeshReloadFramework.MRF_ReloadMesh`), a mod event or
 a console command (`mrf watch <target>`), is `(audit)`, or is `Not in the table: <item>` for something the text of
@@ -115,7 +116,7 @@ name them, and `plugin/MRFTest.cpp` the plugin's entry and the command file.
 Most cases serve a mesh with the bytes of `magic\frostbarrier01.nif`, whose shapes are named `IceMesh`, reload it,
 and look for those shapes where the mesh shows (`probe find <ref>|icemesh` counts them in a reference's 3D). Then
 they serve the original again, reload, and check that the shapes are gone. Where a probe shows content rather than
-names (sky, water, grass, LOD), the case compares the probe's output before and after instead. Facegen heads are
+names (sky, water, grass), the case compares the probe's output before and after instead. Facegen heads are
 checked by a one-letter edit of a texture path in the actor's own facegen file, as another file fails the engine's
 head-part check and the head is then built from parts.
 
@@ -160,10 +161,10 @@ the cases run the same commands in the plugin. A line is a verb and arguments se
 | `combat <actor>\|[target or stop]` | Starts combat with the target (the player by default) through `Actor::StartCombat`, or stops it; the console's `startcombat` starts none in this game. |
 | `newscol <model>` | Makes a static collection form with the model, as a mod's record is (the vanilla game has none), and places it at the player. |
 | `control ready\|keyboard\|0x13\|1\|0\|Ready Weapon` | Hands a button event to one of the player's control handlers. |
-| `probe <kind> ...` | Reports state: `find`, `names`, `ref`, `face`, `headparts`, `casting`, `effects`, `sky`, `water`, `waterupdates`, `grass`, `lod`, `masters`, `masterholders`, `poolpaths`, `held`, `handleholders`, `entry`, `loaded`, `papyrus`, `done`, `modevents`, `loose`, `served`, `gamehour`, `provided`, `changes`, `addons`, `addonrefs`, `withaddons`, `setting`, `beastpreload`, `playerflags`, `enchantart`, `audit`, `unvisited`, `controls`, `camerashake`, `lockpickpreload`, `decapitation`, `buffer`, `particles`, `debris`, `arrows`, `weaponblood`, `decals`, `decalowners`, `skindecals`, `place`, `grabbed`, `preview`, `trientry`, `projectiles` (every projectile the manager keeps, pending ones too), `window`, `input`, `camera` and more. |
+| `probe <kind> ...` | Reports state: `find`, `names`, `ref`, `face`, `headparts`, `casting`, `effects`, `sky`, `water`, `waterupdates`, `grass`, `masters`, `masterholders`, `poolpaths`, `held`, `handleholders`, `entry`, `loaded`, `papyrus`, `done`, `modevents`, `loose`, `served`, `gamehour`, `provided`, `changes`, `addons`, `addonrefs`, `withaddons`, `setting`, `beastpreload`, `playerflags`, `enchantart`, `audit`, `unvisited`, `controls`, `camerashake`, `lockpickpreload`, `decapitation`, `buffer`, `particles`, `debris`, `arrows`, `weaponblood`, `decals`, `decalowners`, `skindecals`, `place`, `grabbed`, `preview`, `trientry`, `projectiles` (every projectile the manager keeps, pending ones too), `window`, `input`, `camera` and more. |
 
 `probe audit` lists every model the database holds (a handle, or a node reference besides its own) that
 `MRF_ForEachLoadedModel` does not report, named from the records and a list of paths the engine hard-codes; copies the
 engine keeps per scale or directional material are tagged. Some of those the framework reloads without reporting them
-(sky, water, grass, LOD, particle masters); anything else is a holder to look at, and `handleholders`,
+(sky, water, grass, particle masters); anything else is a holder to look at, and `handleholders`,
 `masterholders` and `waterupdates` narrow down who holds it.

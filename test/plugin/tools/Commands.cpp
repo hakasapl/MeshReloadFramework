@@ -59,7 +59,6 @@ const std::map<std::string, std::pair<Command, const char*>>& probes()
         {"master", {[](const Arguments& a) { return probeMaster(a.at(0)); }, "<path>: the loaded master node"}},
         {"mapclouds", {[](const Arguments&) { return probeMapClouds(); }, "the world map's cloud bank"}},
         {"grass", {[](const Arguments&) { return probeAllGrass(); }, "grass types per loaded cell"}},
-        {"lod", {[](const Arguments& a) { return probeLod(a.id(0), static_cast<std::int16_t>(std::stoi(a.at(1))), static_cast<std::int16_t>(std::stoi(a.at(2)))); }, "level|x|y: an LOD block"}},
         {"holders", {[](const Arguments& a) { return probeHolders(a.at(0)); }, "<path>: references whose 3D holds the master"}},
         {"entry", {[](const Arguments& a) { return probeEntry(a.at(0)); }, "<path>: database entry state and node"}},
         {"loaded", {[](const Arguments& a) { return probeLoaded(a.at(0)); }, "[filter]: MRF_ForEachLoadedModel"}},

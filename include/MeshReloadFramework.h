@@ -59,7 +59,7 @@ using MRF_ReloadDoneCallback = void (*)(const MRF_ReloadDone& done,
                                         void* context);
 /// @brief Thread-safe: calls back each time requests are done, a frame after the pass that took them ran, once what it
 /// left for later reloaded too or was given up on (a head part the old head still held, a reference the model loader was
-/// loading, grass or LOD the engine was busy for, a LOD block the LOD system still loads). A request asked for again before it was done is reported once. Every caller's requests are reported, the
+/// loading, grass the engine was busy for). A request asked for again before it was done is reported once. Every caller's requests are reported, the
 /// console's and Papyrus's too: look for yours. A new game or a save load ends what was left for later, and reports it.
 /// False for a null callback or one registered already with the context.
 using MRF_RegisterReloadDoneCallbackFn = bool (*)(MRF_ReloadDoneCallback callback,

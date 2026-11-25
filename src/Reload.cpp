@@ -8,7 +8,6 @@
 #include "Frame.h"
 #include "GrassReload.h"
 #include "HolderReload.h"
-#include "LodReload.h"
 #include "MenuReload.h"
 #include "Paths.h"
 #include "SceneReload.h"
@@ -38,8 +37,7 @@ namespace MRF::Reload {
 
 namespace {
 
-    constexpr unsigned BUSY_RETRY_FRAMES = 3600; // Retries while grass or LOD is busy (crossing cells), about a minute.
-    constexpr unsigned LOD_LOAD_FRAMES = 600; // Waits for the LOD system to show a reloaded block again, about 10 s.
+    constexpr unsigned BUSY_RETRY_FRAMES = 3600; // Retries while grass is busy (crossing cells), about a minute.
     constexpr unsigned SOUND_WAIT_FRAMES = 30; // The audio thread lets go of a root within milliseconds.
     constexpr unsigned FOLLOW_UPS = 30; // Retries of references the model loader is loading, 2, 4 and 8 presents apart,
     constexpr unsigned FOLLOW_UP_FRAMES = 10; // then ten: about five seconds in all.
@@ -628,7 +626,7 @@ namespace {
     void finishRequests(Asked asked,
                         bool isReportedNow);
 
-    // Main thread: how many grass and LOD reloads still wait for the engine, by path; a request of the path waits too.
+    // Main thread: how many grass reloads still wait for the engine, by path; a request of the path waits too.
     std::unordered_map<std::string, unsigned> s_engineWaits; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
     /// @brief Work a pass left for the engine to let it do: tried once a frame until it is done.
@@ -688,27 +686,6 @@ namespace {
             .attemptsLeft = attempts,
             .giveUp = std::move(giveUp),
         }));
-    }
-
-    /// @brief The paths of LOD blocks among `paths`.
-    auto lodPaths(const PathSet& paths) -> PathSet
-    {
-        PathSet blocks;
-        for (const auto& path : paths) {
-            if (path.ends_with(".bto") || path.ends_with(".btr") || path.ends_with(".btt")) {
-                blocks.insert(path);
-            }
-        }
-        return blocks;
-    }
-
-    /// @brief Waits for the LOD system to show the restored blocks: one it still loads shows a frame or more later.
-    void finishLodLater(const PathSet& paths,
-                        LodReload::Pending pending)
-    {
-        retryLater(
-            "LOD restore", lodPaths(paths), [pending = std::move(pending)] -> bool { return LodReload::finish(pending); },
-            LOD_LOAD_FRAMES, "A reloaded LOD block did not show again: the LOD system loads it when it shows it there");
     }
 
     /// @brief The master nodes the purge has to free: those of the changed paths, the stale references' paths and the
@@ -953,8 +930,6 @@ namespace {
         EffectReload::Pending effects;
         GrassReload::Pending grass;
         auto grassStatus = Status::NOTHING_TO_DO;
-        LodReload::Pending lod;
-        auto lodStatus = Status::NOTHING_TO_DO;
         ActorReload::Pending actorPending;
         std::vector<ReleasedObject> objects;
         std::unordered_set<const RE::TESObjectREFR*> releasedObjects;
@@ -979,7 +954,6 @@ namespace {
             if (!globalPaths.empty() && (!GrassReload::isFollowedByPlugin() || Frame::isHooked())) {
                 grassStatus = GrassReload::release(globalPaths, grass);
             }
-            lodStatus = LodReload::release(globalPaths, lod);
 
             for (const auto& [actor, paths] : actors) {
                 if (ActorReload::release(*actor, paths, actorPending)) {
@@ -1098,25 +1072,9 @@ namespace {
                 },
                 BUSY_RETRY_FRAMES, "The changed grass is not reloaded: the engine stayed busy");
         }
-        if (lodStatus == Status::BUSY) {
-            retryLater(
-                "LOD", lodPaths(globalPaths),
-                [paths = globalPaths] -> bool {
-                    LodReload::Pending pending;
-                    const auto status = LodReload::release(paths, pending);
-                    if (status == Status::RELEASED) {
-                        Engine::releaseUnused();
-                        if (!LodReload::restore(pending)) {
-                            finishLodLater(paths, std::move(pending));
-                        }
-                    }
-                    return status != Status::BUSY;
-                },
-                BUSY_RETRY_FRAMES, "The changed LOD is not reloaded: the engine stayed busy");
-        }
 
         const bool didRelease = !objects.empty() || !actorPending.isEmpty() || !effects.isEmpty()
-            || grassStatus == Status::RELEASED || lodStatus == Status::RELEASED || didReleaseStars
+            || grassStatus == Status::RELEASED || didReleaseStars
             || !releasedBases.empty() || !castingArt.empty() || !magicItems.empty() || transients != 0U
             || !scene.isEmpty() || !masterParticleAddons.empty() || !sessionPreloads.isEmpty()
             || !engineHolders.isEmpty() || !transientSwaps.isEmpty() || menuPreview.isReleased;
@@ -1246,13 +1204,6 @@ namespace {
 
         if (grassStatus == Status::RELEASED) {
             runGuarded("grass restore", [&] -> void { result.grassCells = restoreGrass(std::move(grass)); });
-        }
-        if (lodStatus == Status::RELEASED) {
-            runGuarded("LOD restore", [&] -> void {
-                if (!LodReload::restore(lod)) {
-                    finishLodLater(globalPaths, std::move(lod));
-                }
-            });
         }
 
         runGuarded("transient swap", [&] -> void { result.effects += TransientReload::restore(transientSwaps); });
@@ -2062,9 +2013,6 @@ void forEachLoadedModel(void (*callback)(const MRF_LoadedModel& model,
         for (const auto& model : HolderReload::destructionModels(*base)) {
             report(model.path, model.model, base, false);
         }
-    }
-    for (const auto& path : LodReload::loadedPaths()) {
-        report(path, nullptr, nullptr, false);
     }
 }
 

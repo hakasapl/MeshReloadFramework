@@ -14,7 +14,7 @@
 //
 // A reference that cannot be reloaded now (the model loader is loading it, another thread holds its lock) is retried a
 // few frames later; one the player holds or an actor sits on, and everything whose old model such a reference holds,
-// waits for the next request. Projectiles, explosions and LOD are covered by their modules.
+// waits for the next request. Projectiles and explosions are covered by their modules. LOD blocks are not reloaded.
 namespace MRF::Reload {
 
 /// @brief Thread-safe: queues a reload of everything that shows the mesh. False for an empty path.

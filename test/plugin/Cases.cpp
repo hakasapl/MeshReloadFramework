@@ -140,11 +140,7 @@ Result tree(Run& run);
 Result treeReal(Run& run);
 Result staticCollection(Run& run);
 Result largeReferences(Run& run);
-Result lodMerged(Run& run);
 Result grass(Run& run);
-Result lodObjects(Run& run);
-Result lodTerrain(Run& run);
-Result lodTrees(Run& run);
 Result auditTundra(Run& run);
 Result generatedWater(Run& run);
 Result materialStatic(Run& run);
@@ -159,7 +155,7 @@ const std::vector<Scene>& scenes()
     static const std::vector<Scene> list {
         // Where the save starts: the cases were written in Whiterun's market.
         {"Town", {}},
-        // Grass, trees, flora and LOD south-west of Whiterun.
+        // Grass, trees and flora south-west of Whiterun.
         {"Tundra", {"console cow tamriel 2 -4"}},
         // Generated water and snowy statics on the north coast.
         {"Coast", {"console cow tamriel 10 30"}},
@@ -301,17 +297,13 @@ const std::vector<Case>& cases()
         {"particle-pool-watersplash", "Default water splash", "Town", {}, particlePoolWatersplash},
         {"cell-buffer", "Not in the table: the cell buffer", "Town", {}, cellBuffer},
         {"audit-town", "(audit)", "Town", {}, auditTown},
-        // ---- The tundra: plants, trees, collections, grass and LOD
+        // ---- The tundra: plants, trees, collections and grass
         {"flora", "Placed objects", "Tundra", {}, flora},
         {"tree", "Placed objects", "Tundra", {}, tree},
         {"tree-real", "Placed objects", "Tundra", {}, treeReal},
         {"static-collection", "Static collections", "Tundra", {}, staticCollection},
         {"large-references", "Large references and distant stand-ins", "Tundra", {}, largeReferences},
-        {"lod-merged", "A mesh merged into an object LOD", "Tundra", {}, lodMerged},
         {"grass", "Grass", "Tundra", {}, grass},
-        {"lod-objects", "Object and terrain LOD blocks", "Tundra", {}, lodObjects},
-        {"lod-terrain", "Object and terrain LOD blocks", "Tundra", {}, lodTerrain},
-        {"lod-trees", "Tree LOD", "Tundra", {}, lodTrees},
         {"audit-tundra", "(audit)", "Tundra", {}, auditTundra},
         // ---- The coast: generated water and directional materials
         {"generated-water", "Generated water", "Coast", {}, generatedWater},

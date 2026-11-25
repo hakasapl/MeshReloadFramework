@@ -210,7 +210,7 @@ struct ChangeOptions {
 };
 
 /// @brief For probes that show content rather than the replacement's names: passes when the probe's content changes
-/// after the swap and comes back after the restore. comparePointers compares the addresses instead (LOD blocks).
+/// after the swap and comes back after the restore. comparePointers compares the addresses instead (a reference's root).
 Result change(const std::vector<std::string>& paths, const std::string& probe, const ChangeOptions& options);
 
 // ------------------------------------------------------------------------------------------------------------ world
@@ -320,22 +320,6 @@ std::vector<Destructible> destructibles(int radius = 600);
 
 /// @brief The spider web placed in front of the player, with its stage model.
 std::optional<Destructible> placeWeb();
-
-struct LodBlock {
-    std::string probe;
-    bool hasObjects = false;
-    bool hasTerrain = false;
-    bool hasTrees = false;
-    std::string objects;
-    std::string terrain;
-    std::string trees;
-};
-
-/// @brief Level 4 LOD blocks of Tamriel loaded around the player, nearest first.
-std::vector<LodBlock> lodBlocks();
-
-/// @brief The player's exterior cell grid coordinates, from its position.
-std::optional<std::pair<int, int>> playerCell();
 
 /// @brief For a skinned armor part, another armor addon's model of the same kind from another folder, as a map from
 /// each file of the part (both of a weighted pair) to the matching file of the other model.

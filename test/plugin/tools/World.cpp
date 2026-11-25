@@ -32,49 +32,6 @@ std::string probeRef(std::uint32_t id)
     return text;
 }
 
-// The LOD node of a block: its object and terrain layers and their blocks.
-std::string probeLod(std::uint32_t level, std::int16_t x, std::int16_t y)
-{
-    static const REL::Relocation<RE::BGSTerrainManager**> manager {REL::RelocationID(516111, 402262)};
-    auto* const active = *manager;
-    if (active == nullptr || active->rootNode == nullptr) {
-        return "lod: no manager";
-    }
-    std::string text = "lod";
-    std::function<void(RE::BGSTerrainNode&)> visit = [&](RE::BGSTerrainNode& node) {
-        if (node.GetLODLevel() == level && node.baseCellX == x && node.baseCellY == y) {
-            text += std::format("\n  node {:p} objects {:p} block {:p} terrain {:p} trees {:p} block {:p}",
-                                static_cast<void*>(&node), static_cast<void*>(node.objects),
-                                node.objects ? static_cast<void*>(node.objects->block) : nullptr,
-                                static_cast<void*>(node.terrain), static_cast<void*>(node.trees),
-                                node.trees ? static_cast<void*>(node.trees->block) : nullptr);
-            // What the tree block shows, which another file's differs in: the allocator can hand a new block the old
-            // one's address.
-            if (const auto* const block = node.trees ? node.trees->block : nullptr) {
-                std::size_t instances = 0;
-                std::uint64_t hash = 0;
-                for (const auto* const group : block->treeGroups) {
-                    if (group == nullptr) {
-                        continue;
-                    }
-                    for (const auto& instance : group->instances) {
-                        instances++;
-                        hash = (hash * 31 + (instance.id & 0xFFFFFF) * 7 + instance.x * 3 + instance.y * 5 + instance.z) % 1000000007ULL;
-                    }
-                }
-                text += std::format(" treeinstances {} treehash {} loaded {}", instances, hash, block->doneLoading);
-            }
-        }
-        if (auto* const children = reinterpret_cast<RE::BGSTerrainNode*>(node.children)) {
-            for (int i = 0; i < 4; i++) {
-                visit(children[i]);
-            }
-        }
-    };
-    visit(*active->rootNode);
-    return text;
-}
-
 // Nearby references with their model, to pick test subjects.
 std::string probeNearby(float radius, const std::string& filter)
 {

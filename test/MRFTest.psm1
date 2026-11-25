@@ -340,7 +340,8 @@ function ConvertFrom-MRFCaseLine {
 function Get-MRFCoverage {
     <#
     .SYNOPSIS
-        Checks the cases (Get-MRFCases) against README.md: every row of the reload matrix needs a case whose Row it starts with, and
+        Checks the cases (Get-MRFCases) against README.md: every row of the reload matrix needs a case whose Row it starts
+        with, but a row marked 🔴 (not reloaded, so nothing to test), and
         every export, Papyrus function, mod event and console command the README's tables list (the first cell of a row
         under Exports, Papyrus and Console) needs a case whose Row or Covers names it. Every case's Row, and each name in
         its Covers, has to start a matrix row, name an export, a function of the Papyrus script, a mod event or a form of
@@ -354,7 +355,11 @@ function Get-MRFCoverage {
     )
     $text = Get-Content $Readme -Raw -Encoding UTF8
     # Matrix rows: a status cell that is a status mark, not text.
-    $rows = @([regex]::Matches($text, '(?m)^\| (.+?) \| ([^\x00-\x7F]+) \|') | ForEach-Object { $_.Groups[1].Value })
+    $matrix = @([regex]::Matches($text, '(?m)^\| (.+?) \| ([^\x00-\x7F]+) \|'))
+    $rows = @($matrix | ForEach-Object { $_.Groups[1].Value })
+    # A row the framework does not reload has nothing to test.
+    $notReloaded = [char]::ConvertFromUtf32(0x1F534)
+    $testedRows = @($matrix | Where-Object { $_.Groups[2].Value.Trim() -ne $notReloaded } | ForEach-Object { $_.Groups[1].Value })
     # MRF_ReloadMesh, MeshReloadFramework.MRF_ReloadMesh (case-sensitive: not MeshReloadFramework.dll), and the console
     # command's forms in backticks: `mrf`, `mrf base`, `mrf <path> watch`.
     $exports = @([regex]::Matches($text, 'MRF_\w+|MeshReloadFramework\.[A-Z]\w+|(?<=`)mrf(?: [^`]+)?(?=`)') | ForEach-Object { $_.Value } | Select-Object -Unique)
@@ -362,7 +367,7 @@ function Get-MRFCoverage {
     $section = if ($text -match '(?s)\n## What is reloaded(.+?)\r?\n## ') { $Matches[1] } else { "" }
     $notInTable = ($section -split "\r?\n" | Where-Object { $_ -notmatch '^\|' }) -join "`n"
     $startsRow = { param($row) @($rows | Where-Object { $_.StartsWith($row, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0 }
-    $uncovered = @($rows | Where-Object {
+    $uncovered = @($testedRows | Where-Object {
             $matrixRow = $_
             -not @($Cases | Where-Object { $matrixRow.StartsWith($_.Row, [StringComparison]::OrdinalIgnoreCase) }).Count
         })

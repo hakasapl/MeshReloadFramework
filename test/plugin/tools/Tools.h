@@ -113,7 +113,6 @@ std::string probeHandleHolders(const std::string& path);
 
 // References, forms and cells: their 3D, models, textures, positions and collision.
 std::string probeRef(std::uint32_t id);
-std::string probeLod(std::uint32_t level, std::int16_t x, std::int16_t y);
 std::string probeNearby(float radius, const std::string& filter);
 std::string probeDestructibles(float radius);
 std::string probeForms(const std::string& type, const std::string& filter);

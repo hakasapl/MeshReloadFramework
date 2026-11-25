@@ -794,49 +794,6 @@ std::optional<Destructible> placeWeb()
     return std::nullopt;
 }
 
-std::optional<std::pair<int, int>> playerCell()
-{
-    const auto match = groups(probe("state"), R"(pos (-?\d+) (-?\d+) (-?\d+))");
-    if (match.empty()) {
-        return std::nullopt;
-    }
-    return std::pair {static_cast<int>(std::floor(std::stod(match[1]) / 4096)), static_cast<int>(std::floor(std::stod(match[2]) / 4096))};
-}
-
-std::vector<LodBlock> lodBlocks()
-{
-    std::vector<LodBlock> found;
-    const auto cell = playerCell();
-    if (!cell) {
-        return found;
-    }
-    const int baseX = static_cast<int>(std::floor(cell->first / 4.0)) * 4;
-    const int baseY = static_cast<int>(std::floor(cell->second / 4.0)) * 4;
-    // Nearest first: farther blocks stream in and out while the player moves.
-    for (const int dx : {8, -8, 0, 12, -12}) {
-        for (const int dy : {0, 8, -8, 12, -12}) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
-            const int x = baseX + dx;
-            const int y = baseY + dy;
-            const auto what = std::format("lod 4|{}|{}", x, y);
-            const auto text = probe(what);
-            if (!has(text, "node ")) {
-                continue;
-            }
-            found.push_back({.probe = what,
-                             .hasObjects = has(text, "objects 0x[0-9a-f]{4,} block 0x[0-9a-f]{4,}"),
-                             .hasTerrain = has(text, "terrain 0x[0-9a-f]{4,}"),
-                             .hasTrees = has(text, "trees 0x[0-9a-f]{4,} block 0x[0-9a-f]{4,}"),
-                             .objects = std::format("meshes\\terrain\\tamriel\\objects\\tamriel.4.{}.{}.bto", x, y),
-                             .terrain = std::format("meshes\\terrain\\tamriel\\tamriel.4.{}.{}.btr", x, y),
-                             .trees = std::format("meshes\\terrain\\tamriel\\trees\\tamriel.4.{}.{}.btt", x, y)});
-        }
-    }
-    return found;
-}
-
 SourceMap armorSource(const std::string& part)
 {
     static const std::vector<std::string> kinds {"cuirass", "torso", "body", "boots", "feet", "gauntlets", "gloves",
