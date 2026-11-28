@@ -40,6 +40,10 @@ namespace {
     std::vector<Target> s_pending; // Reloads the command asked for, printed once done.
     std::vector<Target> s_watched; // Watches the command made: the watcher's reloads are printed too.
     RE::FxDelegateHandler::CallbackFn* s_original = nullptr;
+    // The console menu lives for the session (kAlwaysOpen), and its delegate with it: the callback is wrapped once per
+    // delegate. Wrapping it again whenever the slot holds another function would put mrf over a plugin that wrapped it
+    // after mrf (PGLite's console commands do), and the two would call each other for every line.
+    const RE::FxDelegate* s_wrappedDelegate = nullptr;
     // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
     /// @brief To the console, and to the log, which keeps what the console's display drains.
@@ -274,7 +278,7 @@ namespace {
     {
         auto* const ui = RE::UI::GetSingleton();
         const auto menu = ui != nullptr ? ui->GetMenu(RE::Console::MENU_NAME) : nullptr;
-        if (!menu || !menu->fxDelegate) {
+        if (!menu || !menu->fxDelegate || menu->fxDelegate.get() == s_wrappedDelegate) {
             return;
         }
         for (auto& entry : menu->fxDelegate->callbacks) {
@@ -287,6 +291,7 @@ namespace {
                 callback = &executeCommand;
                 Logger::debug("The console's {} callback goes through mrf", CALLBACK_NAME);
             }
+            s_wrappedDelegate = menu->fxDelegate.get();
             return;
         }
         Logger::warn("The console menu has no {} callback: the mrf command is not available", CALLBACK_NAME);
