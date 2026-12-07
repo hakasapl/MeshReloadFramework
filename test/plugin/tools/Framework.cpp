@@ -141,6 +141,25 @@ std::string callPapyrus(const std::string& function, const std::string& argument
     return std::format("{}.{}({}) dispatched", FRAMEWORK_SCRIPT, function, argument);
 }
 
+// The player's follower through the vanilla follower quest, as the dialogue's script fragments recruit and dismiss one
+// (DialogueFollowerScript on DialogueFollower).
+std::string recruitFollower(std::uint32_t id)
+{
+    auto* const quest = RE::TESForm::LookupByID<RE::TESQuest>(0x000750BA);
+    auto* const actor = id != 0 ? RE::TESForm::LookupByID<RE::Actor>(id) : nullptr;
+    auto* const vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+    auto* const policy = vm != nullptr ? vm->GetObjectHandlePolicy() : nullptr;
+    if (quest == nullptr || policy == nullptr || (id != 0 && actor == nullptr)) {
+        return "recruit: no follower quest or actor";
+    }
+    const auto handle = policy->GetHandleForObject(quest->GetFormType(), quest);
+    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
+    auto* const args = actor != nullptr ? RE::MakeFunctionArguments(static_cast<RE::TESObjectREFR*>(actor))
+                                        : RE::MakeFunctionArguments(std::int32_t {0}, std::int32_t {0});
+    const bool isDispatched = vm->DispatchMethodCall(handle, "DialogueFollowerScript", actor != nullptr ? "SetFollower" : "DismissFollower", args, callback);
+    return std::format("{} {:08X} quest running {} dispatched {}", actor != nullptr ? "recruit" : "dismiss", id, quest->IsRunning(), isDispatched);
+}
+
 std::string probePapyrus(const std::string& function)
 {
     if (!isFrameworkScriptLoaded()) {

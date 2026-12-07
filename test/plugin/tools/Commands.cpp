@@ -74,6 +74,7 @@ const std::map<std::string, std::pair<Command, const char*>>& probes()
         {"withaddons", {[](const Arguments&) { return probeWithAddons(); }, "loaded references with a value node for an addon node, nearest first"}},
         {"playerflags", {[](const Arguments&) { return probePlayerFlags(); }, "the player's AI-controlled flags, which block drawing, its sit state and weapon state"}},
         {"ragdoll", {[](const Arguments& a) { return probeRagdoll(a.id(0)); }, "<actor>: its ragdoll bodies' motion types, in world, active, fastest, and its ragdoll, knock and life states"}},
+        {"following", {[](const Arguments& a) { return probeFollowing(a.id(0)); }, "<actor>: its distance to the player, package, movement, and whether its character controller is in the havok world"}},
         {"graphs", {[](const Arguments& a) { return probeGraphs(a.id(0)); }, "<actor>: its animation graph manager and the managers it follows (furniture, mount), current or stale"}},
         {"enchantart", {[](const Arguments&) { return probeEnchantArt(); }, "weapons whose enchantment shows art on the drawn weapon, with the art's model"}},
         {"setting", {[](const Arguments& a) { return probeSetting(a.at(0)); }, "<name>: a string game setting"}},
@@ -374,6 +375,8 @@ const std::map<std::string, std::pair<Command, const char*>>& commands()
                       return "draw " + a.at(0) + " " + a.at(1);
                   },
                   "<actor>|1 or 0: Actor::DrawWeaponMagicHands, which the ready-weapon control calls for the player (1.7.99 0x1407B3670)"}},
+        {"recruit", {[](const Arguments& a) { return recruitFollower(a.at(0).empty() ? 0 : a.id(0)); },
+                     "[actor]: makes it the player's follower through the follower quest's script, as the dialogue does; none dismisses the follower"}},
         {"movemiddle", {[](const Arguments& a) { return moveProcess(a.id(0), false); }, "<actor>: Actor::MoveToMiddleHigh"}},
         {"movelow", {[](const Arguments& a) {
                          auto* const actor = RE::TESForm::LookupByID<RE::Actor>(a.id(0));

@@ -614,7 +614,7 @@ namespace {
 
     using GraphLink = ActorReload::Pending::GraphLink;
     using ManagerPtr = RE::BSTSmartPointer<RE::BSAnimationGraphManager>;
-    constexpr unsigned GRAPH_LINK_RETRY_FRAMES = 120; // While a skeleton step waits for the model loader.
+    constexpr unsigned SKELETON_RETRY_FRAMES = 120; // While a skeleton step waits for the model loader.
 
     auto managerOf(RE::TESObjectREFR& reference) -> ManagerPtr
     {
@@ -755,6 +755,43 @@ namespace {
         });
     }
 
+    /// @brief Whether InitHavok ran for the actor's 3D: the bit it sets and DetachHavok clears (1.7.99 0x14066FD20,
+    /// 0x140676D00).
+    auto hasHavok(const RE::Actor& actor) -> bool
+    {
+        constexpr std::uint16_t HAVOK_FLAG = 1U << 0U;
+        const auto* const loaded = actor.loadedData;
+        return loaded != nullptr && (loaded->flags & HAVOK_FLAG) != 0;
+    }
+
+    /// @brief Sets up the havok of an actor whose 3D is loaded again, as TES's attach does after the cell's (1.7.99
+    /// 0x1402EE6D0). Update3DModel's skeleton step only does the cell's: the unload took the character controller out
+    /// of the havok world, and without this it stays out, where the actor's AI and animation walk and the actor stays
+    /// in place. So do a seated actor's bodies.
+    /// @return Whether nothing is left to do; false while the 3D is not loaded.
+    auto restoreHavok(RE::Actor& actor) -> bool
+    {
+        if (actor.Get3D() != nullptr && !hasHavok(actor)) {
+            actor.InitHavok();
+        }
+        return actor.Get3D() != nullptr && hasHavok(actor);
+    }
+
+    void restoreHavokLater(const RE::ActorHandle& handle,
+                           unsigned attemptsLeft)
+    {
+        if (attemptsLeft == 0U || !Frame::isHooked()) {
+            Logger::info("An actor's havok was not set up again: it got no 3D");
+            return;
+        }
+        Frame::addTask([handle, attemptsLeft]() -> void {
+            const auto actor = handle.get();
+            if (actor && !restoreHavok(*actor)) {
+                restoreHavokLater(handle, attemptsLeft - 1);
+            }
+        });
+    }
+
 }
 
 auto ActorReload::shownModels(RE::Actor& actor) -> std::vector<ActorReload::Shown>
@@ -867,6 +904,7 @@ auto ActorReload::release(RE::Actor& actor,
         const RE::NiPointer<RE::NiAVObject> root(actor.Get3D());
         const auto manager = managerOf(actor);
         auto graphLinks = manager ? graphLinksOf(actor, manager) : std::vector<LiveLink>();
+        released.hadHavok = hasHavok(actor);
         keepPose(actor);
         Engine::setReference3D(actor, nullptr);
         if (actor.Get3D() == nullptr) {
@@ -1057,6 +1095,9 @@ auto ActorReload::restore(Pending& pending,
                 if (actor->Get3D() == nullptr && (!hasMiddleHigh || !process->middleHigh->update3DModel.any(RE::RESET_3D_FLAGS::kSkeleton))) {
                     Engine::attachReference3D(*actor);
                 }
+                if (released.hadHavok && !restoreHavok(*actor)) {
+                    restoreHavokLater(actor->GetHandle(), SKELETON_RETRY_FRAMES);
+                }
             }
             sendUpdateEvent(actor);
             result.actors++;
@@ -1117,7 +1158,7 @@ auto ActorReload::restore(Pending& pending,
 
     // Once every actor of the pass has its new graph: a rider and its mount may both have been rebuilt.
     relinkGraphs(graphLinks);
-    relinkGraphsLater(std::move(graphLinks), GRAPH_LINK_RETRY_FRAMES);
+    relinkGraphsLater(std::move(graphLinks), SKELETON_RETRY_FRAMES);
     return result;
 }
 

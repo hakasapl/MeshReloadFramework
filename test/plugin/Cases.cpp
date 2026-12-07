@@ -99,6 +99,7 @@ Result skeletonDead(Run& run);
 Result skeletonDeadPose(Run& run);
 Result riding(Run& run);
 Result skeletonFirstPerson(Run& run);
+Result skeletonFollowing(Run& run);
 Result animationObject(Run& run);
 Result dismemberment(Run& run);
 Result decapitation(Run& run);
@@ -259,6 +260,7 @@ const std::vector<Case>& cases()
         {"skeleton-dead-pose", "Skeletons", "Town", {}, skeletonDeadPose},
         {"riding", "An actor riding a horse", "Town", {}, riding},
         {"skeleton-first-person", "Skeletons", "Town", {}, skeletonFirstPerson},
+        {"skeleton-following", "Skeletons", "Town", {}, skeletonFollowing},
         {"animation-object", "Animation objects", "Town", {}, animationObject},
         {"dismemberment", "Dismembered limbs", "Town", {}, dismemberment},
         {"decapitation", "Decapitated heads", "Town", {}, decapitation},

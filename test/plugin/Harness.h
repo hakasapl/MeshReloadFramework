@@ -57,6 +57,7 @@ namespace Forms {
     inline constexpr const char* EXPLOSION = "000439C0";
     inline constexpr const char* SPIDER_WEB = "000999E6"; // A destructible web whose stage model is preloaded.
     inline constexpr const char* AURORA_WEATHER = "0010D9EC";
+    inline constexpr const char* FOLLOWER = "000A2C8E"; // Lydia.
 }
 
 /// @brief The default replacement: a vanilla mesh whose tree is easy to recognize (IceMesh shapes under FrostBarrier01).

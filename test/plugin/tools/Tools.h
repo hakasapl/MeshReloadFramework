@@ -192,6 +192,7 @@ std::string probeEnchantArt();
 std::string probePlayerFlags();
 std::string probeGraphs(std::uint32_t id);
 std::string probeRagdoll(std::uint32_t id);
+std::string probeFollowing(std::uint32_t id);
 std::string setLimb(std::uint32_t id, const std::string& partName, const std::string& model);
 std::string playerState();
 
@@ -213,6 +214,7 @@ std::string preloadBodyPartData();
 // events, and the test plugin as a watch provider.
 std::string probeLoaded(const std::string& filter);
 std::string callPapyrus(const std::string& function, const std::string& argument);
+std::string recruitFollower(std::uint32_t id);
 std::string probePapyrus(const std::string& function);
 extern std::mutex s_doneMutex;
 extern std::vector<std::string> s_done;

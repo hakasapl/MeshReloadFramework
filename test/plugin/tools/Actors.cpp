@@ -555,6 +555,30 @@ std::string probeRagdoll(std::uint32_t id)
                               data.boolBits.underlying(), data.boolFlags.underlying());
 }
 
+// How far an actor is from the player, whether it is a teammate, its package and movement, and whether its havok is set up
+// with its character controller in the world: an actor whose controller is not walks in place.
+std::string probeFollowing(std::uint32_t id)
+{
+    auto* const actor = RE::TESForm::LookupByID<RE::Actor>(id);
+    auto* const player = RE::PlayerCharacter::GetSingleton();
+    if (actor == nullptr || player == nullptr) {
+        return "following: no actor";
+    }
+    const auto* const package = actor->GetCurrentPackage();
+    const auto* const controller = actor->GetCharController();
+    const auto* const loaded = actor->loadedData;
+    const auto position = actor->GetPosition();
+    const auto& state = actor->AsActorState()->actorState1;
+    float speed = 0.0F;
+    actor->GetGraphVariableFloat("Speed", speed);
+    return std::format("following {:08X} distance {:.0f} pos {:.0f} {:.0f} {:.0f} teammate {} package {:08X} walk {} run {} sit {} graph speed {:.0f} "
+                       "havok {} controller in world {}",
+                       id, position.GetDistance(player->GetPosition()), position.x, position.y, position.z, actor->IsPlayerTeammate(),
+                       package != nullptr ? package->GetFormID() : 0, static_cast<int>(state.walking), static_cast<int>(state.running),
+                       static_cast<int>(actor->AsActorState()->GetSitSleepState()), speed, loaded != nullptr && (loaded->flags & 1) != 0,
+                       controller != nullptr && controller->GetHavokWorld() != nullptr);
+}
+
 // A body part's limb model (NAM1).
 std::string setLimb(std::uint32_t id, const std::string& partName, const std::string& model)
 {

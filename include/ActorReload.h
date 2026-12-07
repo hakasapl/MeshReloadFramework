@@ -90,6 +90,7 @@ public:
             std::uint32_t handle = 0;
             bool didReleaseParts = false;
             bool isSkeleton = false; // Its whole 3D was unloaded.
+            bool hadHavok = false; // The unloaded 3D had its havok set up; restore() sets up the new one's.
             std::vector<std::string> skeletonPaths; // The changed skeletons, stale unless isSkeleton.
             std::vector<std::string> headPaths; // The changed paths the head is built from.
             std::vector<AnimationObject> animationObjects; // Requested again by restore().
@@ -131,11 +132,11 @@ public:
         std::vector<StaleActor> stale; // Changed heads and skeletons of actors without the process data to rebuild.
     };
 
-    /// @brief After the purge: rebuilds what release() took (a whole 3D through Update3DModel's skeleton step), sends
-    /// SKSE's NiNodeUpdateEvent, requests the animation objects again and links the graphs release() unlinked again
-    /// (on a later frame for an actor whose skeleton step waits for the model loader). A head built from one of the `pinned` paths
-    /// would take its old model again (the old head lets go of it a frame later): it is left off and reported stale.
-    /// Empties pending. Main thread, between two frames.
+    /// @brief After the purge: rebuilds what release() took (a whole 3D through Update3DModel's skeleton step, and its
+    /// havok, which that step leaves out), sends SKSE's NiNodeUpdateEvent, requests the animation objects again and
+    /// links the graphs release() unlinked again (havok and links on a later frame for an actor whose skeleton step
+    /// waits for the model loader). A head built from one of the `pinned` paths would take its old model again (the old
+    /// head lets go of it a frame later): it is left off and reported stale. Empties pending. Main thread, between two frames.
     /// @brief Erases the face-gen manager's cached models (keyed by a head part's .nif) of the head parts whose .nif or
     /// .tri is in `paths`. A head build takes a cached model as it is, with the morphs it read (1.7.99 0x140432630), so
     /// one built after the purge reads the parts again. The heads that show the old models keep them. Returns how many
