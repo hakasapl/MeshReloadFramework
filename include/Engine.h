@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 
 namespace MRF {
 
@@ -49,6 +51,11 @@ void releaseModelHandle(void* entry);
 /// it once they let go, as it finds released entries by address. Returns whether it retired one; a reader or writer
 /// that keeps the database locked makes it give up.
 [[nodiscard]] auto retireModel(const std::string& path) -> bool;
+
+/// @brief Retires the copies of the paths' models the database still holds, as retireModel() does a model: the engine
+/// keeps one per scale and directional material as an entry of its own, and clones it for the next reference with that
+/// scale or material instead of loading the path. Returns how many it retired.
+[[nodiscard]] auto retireModelCopies(const std::unordered_set<std::string>& paths) -> std::size_t;
 
 /// @brief Retires the face morph database's loaded entry of a `.tri` path as retireModel() does a model's: the heads
 /// that hold its morphs keep them, and the next head built reads the file again.

@@ -14,6 +14,7 @@ using Harness::Run;
 Result auditStart(Run& run);
 Result staticObject(Run& run);
 Result scaledStatic(Run& run);
+Result scaledDoor(Run& run);
 Result clutter(Run& run);
 Result havokObject(Run& run);
 Result furniture(Run& run);
@@ -172,6 +173,7 @@ const std::vector<Case>& cases()
         {"audit-start", "(audit)", "Town", {}, auditStart},
         {"static", "Placed objects", "Town", {}, staticObject},
         {"scaled-static", "Scaled objects", "Town", {}, scaledStatic},
+        {"scaled-door", "Scaled objects", "Town", {}, scaledDoor},
         {"clutter", "Placed objects", "Town", {}, clutter},
         {"havok-object", "Placed objects", "Town", {}, havokObject},
         {"furniture", "Placed objects", "Town", {}, furniture},

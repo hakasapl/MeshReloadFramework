@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <span>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 namespace MRF::Engine {
@@ -111,13 +113,17 @@ auto entryModel(void* entry) -> RE::NiAVObject*
 
 namespace {
 
-    /// @brief Retires the first entry of an entry database (the model database's layout, which the face morph
-    /// database shares) that `matches` picks, while it is loaded or queued for release.
-    template <class Matches> auto retireEntry(std::byte* models,
-                                              const Matches& matches) -> bool
+    /// @brief The extension of a retired entry's ID. No path has it: an extension is up to four characters of a file
+    /// name.
+    constexpr std::uint32_t RETIRED_EXTENSION = 0xFFFFFFFF;
+
+    /// @brief Retires the entries of an entry database (the model database's layout, which the face morph database
+    /// shares) that `matches` picks, while they are loaded or queued for release. Returns how many it retired.
+    template <class Matches> auto retireEntries(std::byte* models,
+                                                const Matches& matches) -> std::size_t
     {
         if (models == nullptr) {
-            return false;
+            return 0;
         }
 
         // The entry cache of the entry database (0xD0 in, the cache 0x40 into it): an open-addressed table of entries
@@ -133,8 +139,6 @@ namespace {
         constexpr std::uint32_t QUEUED_FOR_RELEASE = 0x40000000;
         constexpr std::ptrdiff_t STATE_OFFSET = 0xC;
         constexpr std::ptrdiff_t EXTENSION_OFFSET = 0x4;
-        // No path has it: an extension is up to four characters of a file name.
-        constexpr std::uint32_t RETIRED_EXTENSION = 0xFFFFFFFF;
         constexpr int MAX_TRIES = 10000;
 
         const std::atomic_ref control(REL::RelocateMember<std::uint32_t>(models, CONTROL_OFFSET));
@@ -147,10 +151,10 @@ namespace {
             }
         }
         if (!isLocked) {
-            return false;
+            return 0;
         }
 
-        bool isRetired = false;
+        std::size_t retired = 0;
         auto* const* const table = REL::RelocateMember<std::byte**>(models, CACHE_OFFSET);
         const auto size = REL::RelocateMember<std::uint32_t>(models, SIZE_OFFSET);
         for (auto* const entry : std::span(table, table != nullptr ? size : 0)) {
@@ -160,12 +164,11 @@ namespace {
             const std::atomic_ref state(REL::RelocateMember<std::uint32_t>(entry, STATE_OFFSET));
             if (const auto kind = state.load() & KIND_MASK; kind == LOADED || kind == QUEUED_FOR_RELEASE) {
                 REL::RelocateMember<std::uint32_t>(entry, EXTENSION_OFFSET) = RETIRED_EXTENSION;
-                isRetired = true;
+                retired++;
             }
-            break;
         }
         control.store(0);
-        return isRetired;
+        return retired;
     }
 
 }
@@ -178,7 +181,56 @@ auto retireModel(const std::string& path) -> bool
         return false;
     }
     // Found by its node rather than its ID, which needs no hash of the path.
-    return retireEntry(*database.get(), [&model](std::byte* entry) -> bool { return entryModel(entry) == model.get(); });
+    return retireEntries(*database.get(),
+                         [&model](std::byte* entry) -> bool { return entryModel(entry) == model.get(); })
+        != 0;
+}
+
+auto retireModelCopies(const std::unordered_set<std::string>& paths) -> std::size_t
+{
+    // Clone3D names a scaled reference's copy <model>.<scale> with two decimals, a directional material's <model>.Ds or
+    // <model>.Dm, and one with both <model>.<scale>Ds or <model>.<scale>Dm (1.7.99 0x140277E20). An ID holds the hashes
+    // of the directory and of the name up to its last dot, so the copies with the same whole part of the scale differ
+    // only in the extension.
+    if (paths.empty()) {
+        return 0;
+    }
+
+    constexpr int MAX_SCALE = 10; // What the Creation Kit and the console's setscale allow.
+    constexpr unsigned DIRECTORY_SHIFT = 32;
+    const auto fileOf = [](const RE::BSResource::ID& id) -> std::uint64_t {
+        return (static_cast<std::uint64_t>(id.dir) << DIRECTORY_SHIFT) | id.file;
+    };
+    const auto extensionOf = [](const RE::BSResource::ID& id) -> std::uint32_t {
+        std::uint32_t extension = 0;
+        std::memcpy(&extension, &id.ext, sizeof(extension));
+        return extension;
+    };
+
+    std::unordered_set<std::uint64_t> scaledFiles;
+    std::unordered_set<std::uint64_t> materialFiles;
+    std::unordered_set<std::uint32_t> materialExtensions;
+    for (const auto& path : paths) {
+        RE::BSResource::ID id;
+        for (int scale = 0; scale <= MAX_SCALE; scale++) {
+            id.GenerateFromPath(std::format("{}.{}.00", path, scale).c_str());
+            scaledFiles.insert(fileOf(id));
+        }
+        for (const auto* const material : {"Ds", "Dm"}) {
+            id.GenerateFromPath(std::format("{}.{}", path, material).c_str());
+            materialFiles.insert(fileOf(id));
+            materialExtensions.insert(extensionOf(id));
+        }
+    }
+
+    static const REL::Relocation<std::byte**> database {REL::RelocationID(514145, 400273)};
+    return retireEntries(*database.get(), [&](const std::byte* entry) -> bool {
+        RE::BSResource::ID id;
+        std::memcpy(&id, entry, sizeof(id));
+        return extensionOf(id) != RETIRED_EXTENSION
+            && (scaledFiles.contains(fileOf(id))
+                || (materialFiles.contains(fileOf(id)) && materialExtensions.contains(extensionOf(id))));
+    });
 }
 
 auto retireMorph(const std::string& path) -> bool
@@ -188,7 +240,9 @@ auto retireMorph(const std::string& path) -> bool
     // An entry starts with its ID (file, extension, directory), which the path's meshes\ form gives.
     RE::BSResource::ID id;
     id.GenerateFromPath(Paths::normalize(path).c_str());
-    return retireEntry(*database.get(), [&id](std::byte* entry) -> bool { return std::memcmp(entry, &id, sizeof(id)) == 0; });
+    return retireEntries(*database.get(),
+                         [&id](std::byte* entry) -> bool { return std::memcmp(entry, &id, sizeof(id)) == 0; })
+        != 0;
 }
 
 namespace {
