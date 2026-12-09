@@ -21,6 +21,12 @@ namespace MRF {
  * restore() rebuilds the types and adds the copied groups back, with their fade-in alphas, through the grass cache
  * loader's own calls. A plugin hooking these calls sees an engine removal and a cache load. Other types are untouched,
  * no grass is generated again, and nothing reaches a save.
+ *
+ * A plugin may keep grass on cell objects of its own, which no list of the world holds: No Grass In Objects NG, loading
+ * only from its grass cache, loads all grass that way. Its types show no cell's grass data, so they are found in the
+ * manager's type map, and their model is the one their record names. When one of them changes, release() runs the
+ * engine's grass grid disable and restore() its enable, as the player's cell change does: such a plugin follows them,
+ * taking its cells' grass down and loading it again, and the engine does the same for the cells in the grass radius.
  */
 class GrassReload {
 public:
@@ -76,7 +82,10 @@ public:
         auto operator=(Pending&&) noexcept -> Pending& = default;
         ~Pending() = default;
 
-        [[nodiscard]] auto isEmpty() const -> bool { return m_cells.empty() && m_recreated.empty(); }
+        [[nodiscard]] auto isEmpty() const -> bool
+        {
+            return m_cells.empty() && m_recreated.empty() && !m_hasEmptiedGrid;
+        }
 
     private:
         friend class GrassReload;
@@ -87,6 +96,9 @@ public:
         /// taken down, and restore() has the engine create it again.
         std::vector<RE::TESObjectCELL*> m_recreated;
         std::unordered_map<std::uint64_t, ChangedType> m_changedTypes; // By type key.
+        /// @brief Whether release() ran the grass grid disable, for a changed type no cell of the world holds;
+        /// restore() runs the enable.
+        bool m_hasEmptiedGrid = false;
     };
 
     struct Result {
@@ -94,6 +106,7 @@ public:
         std::size_t recreatedCells = 0; // Cells whose grass the engine creates again.
         std::size_t rebuiltTypes = 0; // Types built from the new bytes.
         std::size_t staleTypes = 0; // Types that kept the old geometry, as something still held their model.
+        bool didRefillGrid = false; // Whether the grass grid enable ran, for the grid release() emptied.
     };
 
     using Status = MRF::Status;
@@ -106,19 +119,22 @@ public:
         const RE::TESGrass* record = nullptr;
     };
 
-    /// @brief The models the grass of the loaded cells is rebuilt from, each once. Main thread.
+    /// @brief The models the grass of the loaded cells is rebuilt from, each once, with those of the types no cell of
+    /// the world holds. Main thread.
     [[nodiscard]] static auto shownModels() -> std::vector<Shown>;
 
     /// @brief Copies and takes down the grass data of every type rebuilt from one of the normalized `paths`; other
-    /// types stay. Main thread, before the caller purges the model database.
+    /// types stay. When a type no cell of the world holds is rebuilt from one of them, the grass grid is emptied too.
+    /// Main thread, before the caller purges the model database.
     /// @return BUSY, with nothing changed, while a loader thread creates a cell's grass; NOTHING_TO_DO when nothing was
     /// taken down; RELEASED when restore() has to run after the purge.
     [[nodiscard]] static auto release(const std::unordered_set<std::string>& paths,
                                       Pending& pending) -> Status;
 
     /// @brief After the purge: rebuilds the released types from their new bytes, adds the copied groups back and
-    /// attaches the shapes for the next frame. Cells the engine changed since, and other worldspaces, are left to the
-    /// engine. Leaves `pending` empty. Main thread; a frame later when isFollowedByPlugin().
+    /// attaches the shapes for the next frame, then fills an emptied grid again. Cells the engine changed since, and
+    /// other worldspaces, are left to the engine. Leaves `pending` empty. Main thread; a frame later when
+    /// isFollowedByPlugin().
     static auto restore(Pending& pending) -> Result;
 
     /// @brief Whether a plugin redirected the grass cache loader's calls restore() goes through. Community Shaders'
