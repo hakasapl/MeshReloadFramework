@@ -1141,6 +1141,24 @@ namespace {
                 result.pinned = pinnedPaths;
             });
         }
+        // The copies the database keeps of a changed model, one per scale and directional material, are entries of
+        // their own. One something still holds would be cloned for the references attached below, whatever the path
+        // serves.
+        runGuarded("copy purge", [&] -> void {
+            auto copiedPaths = releasedPaths;
+            for (const auto& stale : selection.stale) {
+                for (const auto& path : stale.paths) {
+                    if (!heldPaths.contains(path)) {
+                        copiedPaths.insert(path);
+                    }
+                }
+            }
+            if (const auto copies = Engine::retireModelCopies(copiedPaths); copies != 0) {
+                Logger::info("What the reload does not reach keeps {} old scaled or material copies of the changed "
+                             "models until it lets go; new loads get new ones",
+                             copies);
+            }
+        });
         if (!masterParticleAddons.empty()) {
             runGuarded("master particle system restore",
                        [&] -> void { HolderReload::restoreMasterParticleSystems(masterParticleAddons); });

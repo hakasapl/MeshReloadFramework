@@ -79,8 +79,9 @@ without it.
 
 `MRF_ReloadMesh` lets go of every holder of the old model, has the engine release what only its databases hold, as at a
 worldspace change, and has it load the mesh again, in one task between two frames. A model that something the reload
-does not reach still holds through the release is retired from the database: that holder keeps the old model until it
-lets go, and every later load reads the new bytes. `MRF_ReloadReference` and `MRF_ReloadBase` reload only what comes
+does not reach still holds through the release is retired from the database, and so are the copies the engine keeps of
+it per scale and directional material: that holder keeps the old model until it lets go, and every later load reads the
+new bytes. `MRF_ReloadReference` and `MRF_ReloadBase` reload only what comes
 from the reference or the form (an art object's, grass type's or addon node's path is reloaded as `MRF_ReloadMesh`
 reloads it): another reference that shows the same mesh keeps the old model, which is retired, so that reference shows
 the new one once it loads its 3D again. 🟢 reloads as if the game had loaded the new mesh, 🟡 reloads with a
