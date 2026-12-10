@@ -339,6 +339,94 @@ namespace {
         });
     }
 
+    /// @brief The keys of the types the cells' grass data show. A cell whose grass a loader thread creates is skipped,
+    /// as the creation holds its grass lock throughout.
+    auto heldTypeKeys(const std::vector<RE::TESObjectCELL*>& cells) -> std::unordered_set<std::uint64_t>
+    {
+        std::unordered_set<std::uint64_t> keys;
+        for (auto* const cell : cells) {
+            if (hasGrassTask(*cell)) {
+                continue;
+            }
+
+            const RE::BSSpinLockGuard guard(cell->grassCreateLock);
+            const auto* const extra = cell->extraList.GetByType<RE::ExtraCellGrassData>();
+            if (extra == nullptr) {
+                continue;
+            }
+
+            for (const auto* const data : extra->grassHandles) {
+                if (data != nullptr) {
+                    keys.insert(data->grassTypeKey);
+                }
+            }
+        }
+
+        return keys;
+    }
+
+    /// @brief The models of the types none of `heldKeys` names, each once. With no grass data to name a type's model,
+    /// it is the model its record names now when the type's model entry is that file's; a type showing another model is
+    /// left out.
+    auto unheldModels(RE::BGSGrassManager& manager,
+                      const std::unordered_set<std::uint64_t>& heldKeys) -> std::vector<RebuildModel>
+    {
+        struct Unheld {
+            RE::FormID formID = 0;
+            RE::BSResource::ID model; // The ID of the type's model entry.
+        };
+
+        std::vector<Unheld> unheld;
+        {
+            // A type holds its model's entry until it is freed, which takes the write lock.
+            const RE::BSReadLockGuard typeGuard(manager.grassTypeLock);
+            for (const auto& [id, type] : manager.grassTypeMap) {
+                if (type == nullptr || !type->typeModelHandle || heldKeys.contains(std::bit_cast<std::uint64_t>(id))) {
+                    continue;
+                }
+
+                unheld.push_back({.formID = id.formID, .model = type->typeModelHandle->name});
+            }
+        }
+
+        std::vector<RebuildModel> models;
+        std::unordered_set<std::string> seen;
+        for (const auto& type : unheld) {
+            const auto* const record = RE::TESForm::LookupByID<RE::TESGrass>(type.formID);
+            const auto* const name = record != nullptr ? record->GetModel() : nullptr;
+            if (name == nullptr || *name == 0) {
+                continue;
+            }
+
+            auto path = Paths::normalize(name);
+            if (seen.contains(path)) {
+                continue;
+            }
+
+            // GetOrCreateGrassType keys a model's entry by its file name and extension, and a directory of the grass
+            // manager's own in place of the file's (1.7.99 0x140209C60), so the name is all that can be compared.
+            RE::BSResource::ID recordModel;
+            recordModel.GenerateFromPath(path.c_str());
+            if (recordModel.file != type.model.file || !std::ranges::equal(recordModel.ext, type.model.ext)) {
+                continue;
+            }
+
+            seen.insert(path);
+            const bool isVariant = path.starts_with(VARIANT_FOLDER);
+            models.push_back({.name = name, .path = std::move(path), .record = isVariant ? record : nullptr});
+        }
+
+        return models;
+    }
+
+    /// @brief How many of the models are among the normalized `paths`.
+    auto countChanged(const std::vector<RebuildModel>& models,
+                      const std::unordered_set<std::string>& paths) -> std::size_t
+    {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            models, [&paths](const RebuildModel& model) -> bool { return paths.contains(model.path); }));
+    }
+
     /// @brief Copies the groups of a cell's grass data in the order of its group indices, which its fade-in alphas
     /// follow. False when a group has no instance data in memory.
     auto copyGroups(const RE::CellGrassData& data,
@@ -672,6 +760,7 @@ auto GrassReload::shownModels() -> std::vector<GrassReload::Shown>
     }
 
     std::unordered_set<std::string> seen;
+    std::unordered_set<std::uint64_t> heldKeys;
     for (auto* const cell : grassCells(*tes)) {
         if (hasGrassTask(*cell)) {
             continue; // Skipped rather than waited for.
@@ -688,8 +777,18 @@ auto GrassReload::shownModels() -> std::vector<GrassReload::Shown>
                 continue;
             }
 
+            heldKeys.insert(data->grassTypeKey);
             auto model = rebuildModel(*data);
             if (!model.path.empty() && seen.insert(model.path).second) {
+                models.push_back({.path = std::move(model.path), .record = model.record});
+            }
+        }
+    }
+
+    // The types a plugin keeps on cells of its own. Those of a cell skipped above are among them, and show the model.
+    if (auto* const manager = RE::BGSGrassManager::GetSingleton()) {
+        for (auto& model : unheldModels(*manager, heldKeys)) {
+            if (seen.insert(model.path).second) {
                 models.push_back({.path = std::move(model.path), .record = model.record});
             }
         }
@@ -722,7 +821,10 @@ auto GrassReload::release(const std::unordered_set<std::string>& paths,
         }
     }
 
-    if (affectedCells.empty()) {
+    // A changed type no cell of the world holds is on a plugin's own cells: only the grid's disable and enable reach
+    // its grass.
+    const auto changedUnheld = countChanged(unheldModels(*manager, heldTypeKeys(cells)), paths);
+    if (affectedCells.empty() && changedUnheld == 0U) {
         return Status::NOTHING_TO_DO;
     }
 
@@ -766,6 +868,22 @@ auto GrassReload::release(const std::unordered_set<std::string>& paths,
                       cell->GetFormID());
     }
 
+    if (changedUnheld != 0U) {
+        // TES's grass grid disable (1.7.99 0x1401A47E0), which the player's cell change runs before the enable: the
+        // engine takes down all grass of the cells in the grass radius, and a plugin keeping grass on its own cells
+        // follows it (No Grass In Objects NG takes them down, and keeps the grid from filling until the enable). Where
+        // the engine's own disable runs, the cells copied above lose the rest of their grass, and restore() leaves
+        // them to the enable.
+        static const REL::Relocation<void (*)(RE::TES*)> disableGrassGrid {REL::RelocationID(13191, 13336)};
+        disableGrassGrid(tes);
+        copy.m_hasEmptiedGrid = true;
+        Logger::debug("Grass reload emptied the grass grid for {} changed models no cell of the world holds",
+                      changedUnheld);
+        if (const auto left = countChanged(unheldModels(*manager, heldTypeKeys(cells)), paths); left != 0U) {
+            Logger::debug("{} changed grass models stay, grass the grid's disable did not take down holds them", left);
+        }
+    }
+
     // A changed type still in the map has groups in a cell the reload does not see, and keeps its model.
     {
         const RE::BSReadLockGuard typeGuard(manager->grassTypeLock);
@@ -798,6 +916,7 @@ auto GrassReload::restore(Pending& pending) -> GrassReload::Result
 
     // A frame later the world may have moved on: a load, an interior (whose entry takes the exterior grass down while
     // buffered cells keep the worldspace), no grid, or grass switched off (ToggleGrass takes all grass down).
+    // An emptied grid is filled by the engine's own enable then, which the cell change and ToggleGrass run.
     if (tes->GetRuntimeData2().worldSpace != pending.m_worldSpace || tes->interiorCell != nullptr
         || !hasGridCenter(*tes) || !manager->enableGrass) {
         Logger::debug("Grass reload puts back no grass, the player left the area since it was taken down");
@@ -837,6 +956,15 @@ auto GrassReload::restore(Pending& pending) -> GrassReload::Result
         result.recreatedCells++;
     }
 
+    if (pending.m_hasEmptiedGrid) {
+        // TES's grass grid enable (1.7.99 0x1401A46C0): the engine queues the creation of the grass of each cell in the
+        // grass radius that has none (AddCellGrassTask), and a plugin that took its own cells' grass down loads it
+        // again, each from the new models. It shows a few frames later.
+        static const REL::Relocation<void (*)(RE::TES*)> enableGrassGrid {REL::RelocationID(13190, 13335)};
+        enableGrassGrid(tes);
+        result.didRefillGrid = true;
+    }
+
     attachPendingGrassShapes(*manager); // So the next frame shows them.
 
     // A type rebuilt from the old model shares the geometry the held old shape keeps at its address.
@@ -864,6 +992,9 @@ auto GrassReload::restore(Pending& pending) -> GrassReload::Result
                  result.recreatedCells,
                  result.rebuiltTypes,
                  result.staleTypes);
+    if (result.didRefillGrid) {
+        Logger::info("Grass reload fills the grass grid again, for grass no cell of the world holds");
+    }
     pending = Pending();
     return result;
 }
