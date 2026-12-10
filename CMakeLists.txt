@@ -7,7 +7,7 @@ if(POLICY CMP0091)
 endif()
 
 set(PLUGIN_NAME "MeshReloadFramework")
-set(PLUGIN_VERSION "0.1.0")
+set(PLUGIN_VERSION "0.1.1")
 project(${PLUGIN_NAME} VERSION ${PLUGIN_VERSION} LANGUAGES CXX)
 
 if(MSVC)
